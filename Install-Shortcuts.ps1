@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'Aegis.exe'
-if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $PSScriptRoot 'dist\Aegis\Aegis.exe' }
+if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $PSScriptRoot 'dist\v2.4\Aegis\Aegis.exe' }
 if (-not (Test-Path -LiteralPath $exe)) { throw 'Build or extract Aegis before installing shortcuts.' }
 $exe = (Resolve-Path -LiteralPath $exe).Path
 $shellObject = New-Object -ComObject WScript.Shell

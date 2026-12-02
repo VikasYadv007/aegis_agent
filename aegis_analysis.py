@@ -104,6 +104,8 @@ def extract_screencapture_domain(filename):
 
 
 class FileRecord:
+    kind = "file"
+
     def __init__(self, path):
         self.path = Path(path)
         self.name = self.path.name
@@ -134,7 +136,7 @@ class FileRecord:
                         if len(domain) == 32 and domain.isalpha() and domain.islower():
                             continue
                         return domain
-        except:
+        except (OSError, ValueError):
             pass
         return None
 
@@ -281,8 +283,15 @@ def analyze(
     progress=None,
     api_key="",
     model="gemini-2.5-flash",
+    task="Files only",
 ):
     """Return a deterministic, editable plan. Read only immediate child files."""
+    from aegis_folders import TASKS, analyze_folders
+
+    if task not in TASKS:
+        raise ValueError("Unknown organization task")
+    if task != "Files only":
+        return analyze_folders(root, task, exclusions, cancel, progress, duplicates)
     root = Path(root).resolve()
     excluded = {part.strip().lower() for part in exclusions.split(",") if part.strip()}
     records, warnings = [], []

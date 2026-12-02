@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import tempfile
+import hashlib
+import stat as stat_module
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +46,7 @@ def validate_folder(name):
     if (
         not name
         or name in {".", ".."}
+        or name.casefold().startswith(".aegis")
         or len(name) > 100
         or name.endswith((".", " "))
         or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
@@ -60,12 +63,91 @@ def fingerprint(path):
     return [stat.st_size, stat.st_mtime_ns, stat.st_ino]
 
 
+def is_link(path):
+    """Include Windows junctions and other reparse points, not just symlinks."""
+    info = Path(path).lstat()
+    return Path(path).is_symlink() or bool(
+        getattr(info, "st_file_attributes", 0) & 0x400
+    )
+
+
+def folder_snapshot(path, cancel=None, limit=100000):
+    """Metadata manifest for an intact directory move; never follows links.
+
+    Relative paths make this signature stable after a rename. Contents are not
+    uploaded or read; nested additions, removals and normal edits invalidate it.
+    """
+    root = Path(path)
+    digest = hashlib.sha256()
+    count, size, names = 0, 0, []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        if is_link(directory):
+            raise ValueError(
+                f"Linked or reparse folder left untouched: {directory.name}"
+            )
+        with os.scandir(directory) as stream:
+            entries = []
+            for entry in stream:
+                if cancel and cancel.is_set():
+                    raise InterruptedError("Folder inspection cancelled")
+                if len(entries) + count >= limit:
+                    raise ValueError(
+                        f"Folder exceeds the safety inspection limit ({limit:,} entries)"
+                    )
+                entries.append(entry)
+            entries.sort(key=lambda entry: entry.name)
+        for entry in entries:
+            if cancel and cancel.is_set():
+                raise InterruptedError("Folder inspection cancelled")
+            count += 1
+            if count > limit:
+                raise ValueError(
+                    f"Folder exceeds the safety inspection limit ({limit:,} entries)"
+                )
+            child = Path(entry.path)
+            info = child.lstat()
+            if child.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError(
+                    f"Folder contains a link or cloud placeholder: {child.name}"
+                )
+            directory_entry = stat_module.S_ISDIR(info.st_mode)
+            if not directory_entry and not stat_module.S_ISREG(info.st_mode):
+                raise ValueError(f"Unsupported entry inside folder: {child.name}")
+            relative = child.relative_to(root).as_posix()
+            digest.update(
+                json.dumps(
+                    [
+                        relative,
+                        directory_entry,
+                        info.st_size,
+                        info.st_mtime_ns,
+                        info.st_ino,
+                    ],
+                    ensure_ascii=True,
+                ).encode()
+            )
+            if len(names) < 200:
+                names.append(child.name)
+            if directory_entry:
+                pending.append(child)
+            else:
+                size += info.st_size
+    return {
+        "signature": digest.hexdigest(),
+        "entries": count,
+        "size": size,
+        "names": names,
+    }
+
+
 def safe_move(source, destination):
     """Same-volume Windows rename preserves file metadata and refuses collisions."""
     source, destination = Path(source), Path(destination)
     if destination.exists():
         raise FileExistsError(f"Destination already exists: {destination.name}")
-    if source.is_symlink() or destination.parent.is_symlink():
+    if is_link(source) or is_link(destination.parent):
         raise ValueError("Symbolic links cannot be organized.")
     if os.name != "nt":
         raise OSError("This file mover requires Windows no-overwrite rename semantics.")
@@ -109,16 +191,34 @@ def execute_plan(root, plan, progress=None, cancel=None):
     if not plan or (cancel and cancel.is_set()):
         return 0, []
     # Validate all destinations before touching any user files.
+    sources = {item["record"].path.resolve() for item in plan}
     for item in plan:
         validate_folder(item["dest_folder"])
         src = item["record"].path
         dest_dir = root / item["dest_folder"]
         if src.parent.resolve() != root or dest_dir.resolve().parent != root:
             raise ValueError("A destination escapes the selected folder.")
+        if dest_dir.resolve() in sources:
+            raise ValueError(
+                "A parent category cannot also be an item being moved. Change the destination or exclude that folder."
+            )
+        if dest_dir.exists() and is_link(dest_dir):
+            raise ValueError("A parent category cannot be a linked folder or junction.")
+    # Remember custom category anchors for folder tasks, but not session folders
+    # from the original file-only workflow (which may later need grouping).
+    category_names = {item["dest_folder"] for item in plan if item.get("topic_parent")}
+    if category_names:
+        category_path = root / ".aegis-categories.json"
+        existing = {
+            name for name in load_json(category_path, []) if isinstance(name, str)
+        }
+        save_json(category_path, sorted(existing | category_names))
     journal = root / JOURNAL
     if journal.exists():
         archive = root / ".aegis-history"
         archive.mkdir(exist_ok=True)
+        if is_link(archive):
+            raise ValueError("Recovery archive must not be a link or junction.")
         journal.rename(
             archive / (datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".jsonl")
         )
@@ -131,7 +231,16 @@ def execute_plan(root, plan, progress=None, cancel=None):
             dest = root / item["dest_folder"] / src.name
             try:
                 if fingerprint(src) != item["record"].identity:
-                    raise ValueError("File changed since preview; analyze again")
+                    raise ValueError("Item changed since preview; analyze again")
+                tree = getattr(item["record"], "tree_signature", None)
+                if (
+                    tree is not None
+                    and folder_snapshot(src, cancel)["signature"] != tree
+                ):
+                    raise ValueError(
+                        "Folder contents changed since preview; analyze again"
+                    )
+                created_parent = not dest.parent.exists()
                 dest.parent.mkdir(exist_ok=True)
                 if dest.parent.resolve().parent != root or dest.exists():
                     raise FileExistsError(
@@ -141,6 +250,9 @@ def execute_plan(root, plan, progress=None, cancel=None):
                     "original": str(src),
                     "new": str(dest),
                     "identity": fingerprint(src),
+                    "kind": "folder" if tree is not None else "file",
+                    "tree": tree,
+                    "created_parent": created_parent,
                 }
                 # Persist intent BEFORE rename so interruption never loses the recovery path.
                 append_record(stream, record)
@@ -193,14 +305,26 @@ def undo(root, journal_path=None, progress=None, cancel=None):
                 not src.exists()
                 and dest.exists()
                 and fingerprint(dest) == item["identity"]
+                and (
+                    not item.get("tree")
+                    or folder_snapshot(dest, cancel)["signature"] == item["tree"]
+                )
             ):
                 continue  # Intent that did not move, or already restored in a prior attempt.
             if fingerprint(src) != item["identity"]:
                 raise ValueError("Organized file changed; left untouched")
+            if (
+                item.get("tree")
+                and folder_snapshot(src, cancel)["signature"] != item["tree"]
+            ):
+                raise ValueError(
+                    "Folder contents changed after organization; left untouched"
+                )
             safe_move(src, dest)
             restored += 1
             try:
-                src.parent.rmdir()  # Only succeeds for empty folders.
+                if item.get("created_parent", True):
+                    src.parent.rmdir()  # Only succeeds for empty folders.
             except OSError:
                 pass
         except (OSError, ValueError) as exc:

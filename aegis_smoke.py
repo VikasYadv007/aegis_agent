@@ -75,14 +75,85 @@ def run(output):
             assert not app.organization_plan[0]["included"]
             app.toggle_selected()
             assert app.organization_plan[0]["included"]
-            app.dest_entry.delete(0, "end")
-            app.dest_entry.insert(0, "Custom folder")
+            app.destination_var.set("Custom folder")
             app.update_file_destination()
             assert app.organization_plan[0]["dest_folder"] == "Custom folder"
+            app.open_editor()
+            app.update()
+            original_destination = app.organization_plan[0]["dest_folder"]
+            app.editor_entry.delete(0, "end")
+            app.editor_entry.insert(0, "../outside")
+            app.apply_editor_destination()
+            assert app.edit_dialog is not None
+            assert app.editor_error.cget("text")
+            assert app.organization_plan[0]["dest_folder"] == original_destination
+            app.editor_entry.delete(0, "end")
+            app.editor_entry.insert(0, "Edited in dialog")
+            app.apply_editor_destination()
+            assert app.edit_dialog is None
+            assert app.organization_plan[0]["dest_folder"] == "Edited in dialog"
+            assert "Selected folder:" in app.folder_label.cget("text")
+            assert "Preview ready" in app.folder_state.cget("text")
+            app.deiconify()
+            app.state("normal")
+            app.geometry("1000x600")
+            app.update()
+            for _ in range(15):
+                app.update()
+                time.sleep(0.02)
+            app.adapt_layout()
+            app.update()
+            assert app.tree.winfo_height() >= 150
+            assert app.folder_card.winfo_manager() == "grid"
+            assert app.focused_preview, (
+                app.winfo_width(),
+                app._get_window_scaling(),
+                app.layout_override,
+                app.geometry(),
+            )
+            assert app.analyze_button.winfo_ismapped()
+            app.geometry("1380x850")
+            app.update()
+            for _ in range(15):
+                app.update()
+                time.sleep(0.02)
+            app.adapt_layout()
+            app.update()
+            assert not app.focused_preview
+            assert app.mode_row.winfo_ismapped()
+            app.select_page()
+            assert len(app.selected_indices()) == len(samples)
+            app.tree.selection_set("0")
+            app.withdraw()
+            snapshot = [
+                (i["dest_folder"], i["included"]) for i in app.organization_plan
+            ]
+            for palette in module.PALETTES:
+                app.accent_menu.choose(palette)
+                app.update()
+                assert app.settings["accent"] == palette
+                assert snapshot == [
+                    (i["dest_folder"], i["included"]) for i in app.organization_plan
+                ]
+            app.toggle_focus()
+            app.update()
+            assert app.focused_preview and not app.mode_row.winfo_manager()
+            assert app.folder_card.winfo_manager() == "grid"
+            assert app.folder_path.get() == str(target)
+            app.toggle_focus()
+            app.update()
+            assert not app.focused_preview and app.folder_card.winfo_manager() == "grid"
             app.export_plan(root / "report.csv")
             assert (root / "report.csv").exists()
             app.run_execution()
             wait()
+            assert "Organization complete" in app.folder_state.cget("text")
+            app.tree.selection_set("0")
+            app.open_editor()
+            app.update()
+            assert app.edit_dialog is not None
+            assert app.editor_entry.cget("state") == "readonly"
+            app.close_editor()
             assert all(
                 not (target / name).exists() for name in samples
             ), "Execution failed"
@@ -99,11 +170,25 @@ def run(output):
                 app.change_theme(theme)
                 app.update()
             app.strategy.set("File type")
+            app.strategy_changed("File type")
             app.run_analysis()
             wait()
             assert any(
                 item["dest_folder"] == "Documents" for item in app.organization_plan
             )
+            saved_plan = app.organization_plan
+            module.messagebox.askyesno = lambda *a, **k: False
+            app.strategy.set("By month")
+            app.strategy_changed("By month")
+            assert app.strategy.get() == "File type"
+            assert app.organization_plan is saved_plan
+            module.messagebox.askyesno = lambda *a, **k: True
+            app.strategy.set("By month")
+            app.strategy_changed("By month")
+            assert app.phase == "empty" and not app.organization_plan
+            assert app.execute_button.cget("state") == "disabled"
+            app.run_analysis()
+            wait()
             # A large preview renders a bounded page instead of thousands of widgets.
             original = app.organization_plan
             app.organization_plan = [dict(original[0]) for _ in range(601)]
@@ -115,6 +200,64 @@ def run(output):
             assert len(app.tree.get_children()) == 101
             app.organization_plan = original
             app.reset_page()
+            # Folder-only and combined tasks use real nested directories, not mocks.
+            folder_samples = {
+                "Resumes January 2025": "nested/Vikas CV.pdf",
+                "Google Job Application": "cover letter.txt",
+                "Software November": "setup.txt",
+            }
+            for name, child in folder_samples.items():
+                path = target / name / child
+                path.parent.mkdir(parents=True)
+                path.write_text("folder sample", encoding="utf-8")
+            unknown = target / "Miscellaneous"
+            unknown.mkdir()
+            (unknown / "random.txt").write_text("leave untouched")
+            app.task.set("Folders only")
+            app.task_changed("Folders only")
+            app.run_analysis()
+            wait()
+            assert len(app.organization_plan) == 4
+            assert len(app.ready_items()) == 3
+            assert all(
+                getattr(i["record"], "kind", "") == "folder"
+                for i in app.organization_plan
+            )
+            app.run_execution()
+            wait()
+            assert (
+                target / "Resumes/Resumes January 2025/nested/Vikas CV.pdf"
+            ).exists()
+            assert all(
+                (target / name).exists() for name in samples
+            ), "Folder-only moved a loose file"
+            assert unknown.exists(), "Unclassified folder moved without review"
+            app.run_undo()
+            wait()
+            assert all(
+                (target / name / child).exists()
+                for name, child in folder_samples.items()
+            )
+            (target / "Vikas Resume.pdf").write_text("loose resume")
+            app.task.set("Files & folders")
+            app.task_changed("Files & folders")
+            app.run_analysis()
+            wait()
+            assert any(
+                i["record"].name == "Vikas Resume.pdf" and i["dest_folder"] == "Resumes"
+                for i in app.organization_plan
+            )
+            app.run_execution()
+            wait()
+            assert (target / "Resumes/Vikas Resume.pdf").exists()
+            assert (target / "Resumes/Resumes January 2025").is_dir()
+            app.run_undo()
+            wait()
+            assert (target / "Vikas Resume.pdf").exists()
+            assert all(
+                (target / name / child).exists()
+                for name, child in folder_samples.items()
+            )
             output.write_text(
                 json.dumps(
                     {
@@ -133,8 +276,21 @@ def run(output):
                             "undo",
                             "unicode paths",
                             "light/dark themes",
+                            "four color palettes preserve preview",
+                            "modal destination editor",
+                            "focus preview and restore setup",
+                            "persistent selected folder and completion status",
+                            "compact preview has multiple visible rows",
+                            "responsive settings and always-visible analyze action",
+                            "inline invalid destination handling",
+                            "read-only result details",
+                            "strategy change confirmation and stale preview invalidation",
+                            "select all visible rows",
                             "file-type mode",
                             "601-row pagination",
+                            "folder-only move and undo",
+                            "combined files and folders move and undo",
+                            "unclassified folders excluded",
                         ],
                     },
                     indent=2,

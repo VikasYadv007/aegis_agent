@@ -1,4 +1,4 @@
-# Aegis 2.0 — logic review and improvement roadmap
+# Aegis 2.4 — logic review and improvement roadmap
 
 ## Improvements implemented
 
@@ -31,7 +31,7 @@
 
 ## Deliberate limits and remaining risks
 
-- Scanning is top-level only. Recursive organization needs explicit policies for preserving hierarchy and avoiding cycles/junctions.
+- The task selects immediate child files/folders only. Folder contents are recursively inventoried for safety, but are never rearranged. Links/junctions and oversized/inaccessible trees are skipped. Folder topic suggestions use names, not document understanding; ambiguous entries remain excluded for manual review.
 - Name/type/time grouping cannot reliably infer document meaning; review remains essential. Gemini only sees names and origins.
 - Hashing same-size large files can be slow. Cancellation is checked between blocks, but a blocked filesystem read or network share can still delay it.
 - Recovery is identity-based, not a backup. Hard power loss, disk failure, externally edited journals, or changing directory junctions can still require manual recovery. Filesystem path checks are not a security boundary against a concurrent malicious local process.
@@ -45,3 +45,13 @@
 Automated regression tests cover file collisions, timestamp preservation, file changes since preview, interrupted journals, retryable undo, archived recovery, exclusion/no-op behavior, cancellation, deterministic plans, session bounds, duplicate false positives, month/type grouping, and path validation.
 
 The packaged smoke check exercises startup, all screens, light/dark appearance, analysis, duplicate filtering, inclusion toggles, destination edits, CSV export, actual file moves and undo, Unicode paths, file-type mode, and a 601-row paginated preview using disposable files. Native-window inspection was used to examine the workspace and Preferences and correct display-scaling and contrast issues.
+
+## Folder grouping added in 2.1
+
+Separate file-only, folder-only, and combined tasks now preserve original folder hierarchies beneath readable categories. A directory metadata manifest checks nested changes before move and undo. Existing category anchors are not moved; self-nesting and destination/source dependencies are rejected. Previously existing empty category directories survive undo. The regression suite includes 19 folder-specific checks, and packaged integration tests execute and reverse both folder-only and combined plans on temporary nested fixtures.
+
+## December 2026 usability review
+
+Reviewed the maintained launcher, UI, analysis, folder classifier, move/recovery code, build scripts, and the older launch paths. Version 2.4 fixes stale strategy previews, inaccessible post-run details, off-screen detail windows, obsolete agent-1 UI launch, invalid saved option values, hidden Analyze controls in focused mode, and inconsistent secondary-button colors. Removed unused inspector widgets. Compact and wide layouts are exercised in the packaged integration check.
+
+Current limits: Windows no-overwrite semantics are required. Folder classification remains heuristic; unclear folders need human review. Filesystem changes after preview are rechecked before moving. Optional Gemini is not exercised against the live service during offline release verification. Installer signing and testing on other Windows machines remain separate release tasks.

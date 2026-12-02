@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 from aegis_analysis import analyze, AnalysisCancelled
+from aegis_folders import TASKS
 from aegis_core import (
     data_dir,
     load_json,
@@ -20,16 +21,170 @@ from aegis_core import (
     undo,
     recovery_sessions,
     JOURNAL,
+    is_link,
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.4.0"
 BG = ("#F3F5F9", "#111827")
 CARD = ("#FFFFFF", "#1B2536")
 TEXT = ("#182538", "#ECF1F9")
-MUTED = ("#66758B", "#A3B1C5")
-BORDER = ("#E1E7EF", "#334156")
+MUTED = ("#4D6078", "#B8C7DA")
+BORDER = ("#C9D5E4", "#465874")
 BLUE, HOVER = "#3265E8", "#2452C8"
 SOFT = ("#EAF0FF", "#263B60")
+
+PALETTES = {
+    "Ocean": (
+        "#2456D6",
+        "#1945B8",
+        ("#E8EFFF", "#263E68"),
+        ("#F0F4FB", "#101B2E"),
+        ("#FFFFFF", "#1A2940"),
+    ),
+    "Emerald": (
+        "#08745D",
+        "#065B49",
+        ("#DDF4EB", "#183F38"),
+        ("#EFF7F3", "#101F1C"),
+        ("#FFFFFF", "#1A302A"),
+    ),
+    "Violet": (
+        "#7042CE",
+        "#5831A8",
+        ("#EFE8FF", "#3B2D59"),
+        ("#F5F1FC", "#1B152A"),
+        ("#FFFFFF", "#2B213E"),
+    ),
+    "Amber": (
+        "#97540A",
+        "#764006",
+        ("#FFF0D9", "#4B3622"),
+        ("#FBF5EB", "#241C14"),
+        ("#FFFFFF", "#35291E"),
+    ),
+}
+
+
+def set_palette(name):
+    global BLUE, HOVER, SOFT, BG, CARD
+    BLUE, HOVER, SOFT, BG, CARD = PALETTES.get(name, PALETTES["Ocean"])
+
+
+class ChoiceBar(ctk.CTkFrame):
+    """Readable choice chips with keyboard focus and unmistakable selection."""
+
+    def __init__(self, master, values, command=None, font=None, **kwargs):
+        super().__init__(master, fg_color="transparent", corner_radius=10)
+        self.values, self.command, self.choice, self.state = (
+            list(values),
+            command,
+            "",
+            "normal",
+        )
+        self.buttons = {}
+        for index, value in enumerate(values):
+            button = ctk.CTkButton(
+                self,
+                text=value,
+                font=font,
+                height=36,
+                width=max(76, len(value) * 8 + 24),
+                corner_radius=9,
+                border_width=1,
+                command=lambda value=value: self.choose(value),
+            )
+            button.grid(row=0, column=index, padx=(0, 5), pady=2)
+            button.bind("<Return>", lambda e, value=value: self.choose(value))
+            self.buttons[value] = button
+        self.refresh()
+
+    def get(self):
+        return self.choice
+
+    def set(self, value):
+        self.choice = value
+        self.refresh()
+
+    def choose(self, value):
+        if self.state == "disabled":
+            return
+        self.set(value)
+        if self.command:
+            self.command(value)
+
+    def refresh(self):
+        for value, button in self.buttons.items():
+            active = value == self.choice
+            button.configure(
+                fg_color=BLUE if active else CARD,
+                hover_color=HOVER if active else SOFT,
+                text_color="#FFFFFF" if active else TEXT,
+                border_color=BLUE if active else BORDER,
+                text_color_disabled=("#65758C", "#A4B0C1"),
+                state=self.state,
+            )
+
+    def configure(self, **kwargs):
+        state = kwargs.pop("state", None)
+        if state is not None:
+            self.state = state
+            self.refresh()
+        if kwargs:
+            super().configure(**kwargs)
+
+
+class HoverTip:
+    def __init__(self, widget, text):
+        self.widget, self.text, self.timer, self.popup = widget, text, None, None
+        widget.bind("<Enter>", self.schedule, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+        widget.bind("<Destroy>", self.hide, add="+")
+
+    def schedule(self, event=None):
+        self.hide()
+        self.timer = self.widget.after(650, self.show)
+
+    def show(self):
+        self.timer = None
+        if not self.widget.winfo_exists():
+            return
+        popup = self.popup = ctk.CTkToplevel(self.widget)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        label = ctk.CTkLabel(
+            popup,
+            text=self.text,
+            fg_color=("#182538", "#E8EFFA"),
+            text_color=("#FFFFFF", "#182538"),
+            corner_radius=8,
+            padx=12,
+            pady=10,
+            wraplength=280,
+            justify="left",
+            font=("Segoe UI", 13),
+        )
+        label.pack()
+        popup.update_idletasks()
+        x = min(
+            self.widget.winfo_rootx(),
+            self.widget.winfo_screenwidth() - popup.winfo_reqwidth() - 16,
+        )
+        y = min(
+            self.widget.winfo_rooty() + self.widget.winfo_height() + 6,
+            self.widget.winfo_screenheight() - popup.winfo_reqheight() - 20,
+        )
+        popup.geometry(f"+{max(0,x)}+{max(0,y)}")
+        popup.deiconify()
+
+    def hide(self, event=None):
+        if self.timer:
+            self.widget.after_cancel(self.timer)
+            self.timer = None
+        if self.popup:
+            self.popup.destroy()
+            self.popup = None
 
 
 def human_size(value):
@@ -47,6 +202,31 @@ class AegisAgentApp(ctk.CTk):
         self.history_path = data_dir() / "aegis_history.json"
         self.settings = load_json(self.settings_path, {})
         self.settings.pop("api_key", None)
+        for key, allowed, fallback in (
+            ("theme", ("Light", "Dark", "System"), "Light"),
+            ("accent", PALETTES, "Ocean"),
+            ("task", TASKS, "Files only"),
+            (
+                "strategy",
+                ("Smart sessions", "File type", "By month", "Gemini assisted"),
+                "Smart sessions",
+            ),
+        ):
+            if (
+                not isinstance(self.settings.get(key), str)
+                or self.settings[key] not in allowed
+            ):
+                self.settings[key] = fallback
+        if not isinstance(self.settings.get("last_dir", ""), str):
+            self.settings["last_dir"] = ""
+        if not isinstance(self.settings.get("recent_folders", []), list):
+            self.settings["recent_folders"] = []
+        if not isinstance(self.settings.get("exclusions", ""), str):
+            self.settings["exclusions"] = ".ini, .tmp, .sys, .lnk"
+        set_palette(self.settings.get("accent", "Ocean"))
+        self.focused_preview = False
+        self.layout_override = False
+        self.edit_dialog = None
         ctk.set_appearance_mode(self.settings.get("theme", "Light"))
         super().__init__()
         self.title("Aegis · File Organizer")
@@ -65,9 +245,9 @@ class AegisAgentApp(ctk.CTk):
             for name, size, weight in [
                 ("title", 28, "bold"),
                 ("h2", 18, "bold"),
-                ("body", 13, "normal"),
-                ("bold", 13, "bold"),
-                ("small", 11, "normal"),
+                ("body", 14, "normal"),
+                ("bold", 14, "bold"),
+                ("small", 12, "normal"),
                 ("metric", 26, "bold"),
             ]
         }
@@ -100,11 +280,53 @@ class AegisAgentApp(ctk.CTk):
         self.switch_view("Workspace")
         self.update_folder_label()
         self.render_plan()
+        self.task_changed(self.task.get(), persist=False)
         self.bind("<Control-o>", lambda e: self.change_target_folder())
         self.bind("<Control-f>", self.focus_search)
+        self.bind("<Control-Shift-F>", lambda e: self.toggle_focus())
         self.bind("<Control-Return>", lambda e: self.run_execution())
+        self.bind("<F5>", lambda e: self.run_analysis())
         self.bind("<Escape>", lambda e: self.cancel_operation() if self.busy else None)
         self.after(50, self.drain_events)
+        self.layout_timer = None
+        self.bind("<Configure>", self.schedule_layout, add="+")
+        self.after(100, self.adapt_layout)
+
+    def schedule_layout(self, event):
+        if event.widget is not self:
+            return
+        if self.layout_timer:
+            self.after_cancel(self.layout_timer)
+        self.layout_timer = self.after(100, self.adapt_layout)
+
+    def adapt_layout(self):
+        self.layout_timer = None
+        if not self.layout_override:
+            self.focused_preview = (
+                self.winfo_width() / self._get_window_scaling() < 1200
+            )
+        self.focus_button.configure(
+            text="Show settings" if self.focused_preview else "Hide settings"
+        )
+        if self.focused_preview:
+            self.mode_row.grid_remove()
+        else:
+            self.mode_row.grid()
+        # The address and status always remain visible, even in focused mode.
+        self.folder_card.grid()
+        width = max(
+            400, self.folder_card.winfo_width() / self._get_window_scaling() - 40
+        )
+        self.folder_state.configure(wraplength=int(width))
+        self.folder_label.configure(wraplength=int(max(250, width - 270)))
+
+    def toggle_focus(self):
+        self.layout_override = True
+        self.focused_preview = not self.focused_preview
+        self.focus_button.configure(
+            text="Show settings" if self.focused_preview else "Hide settings"
+        )
+        self.adapt_layout()
 
     def label(self, parent, text, font="body", color=None, **kwargs):
         return ctk.CTkLabel(
@@ -112,18 +334,42 @@ class AegisAgentApp(ctk.CTk):
         )
 
     def button(self, parent, text, command, primary=False, **kwargs):
-        return ctk.CTkButton(
+        button = ctk.CTkButton(
             parent,
             text=text,
             command=command,
-            height=34,
-            corner_radius=8,
+            height=38,
+            corner_radius=10,
+            border_width=1,
+            border_color=BLUE if primary else BORDER,
             font=self.fonts["bold"],
             fg_color=BLUE if primary else SOFT,
-            hover_color=HOVER if primary else ("#DBE5FD", "#344D75"),
-            text_color="#FFFFFF" if primary else (BLUE, "#B9CDFF"),
+            hover_color=HOVER if primary else BG,
+            text_color="#FFFFFF" if primary else TEXT,
+            text_color_disabled=("#63758D", "#9BAEC6"),
             **kwargs,
         )
+        tips = {
+            "Show settings": "Choose what to organize and how. Ctrl+Shift+F toggles this panel.",
+            "Hide settings": "Expand the list. Your selected folder stays visible.",
+            "Details / edit": "Inspect full paths and reasons, or change the destination. Enter also opens details.",
+            "Export preview CSV": "Export all items, including other pages and filtered rows.",
+            "Analyze folder": "Create a preview. No files or folders are moved.",
+            "Organize items": "Move only included items after confirmation. Ctrl+Enter.",
+            "Undo latest": "Restore the most recent session. Conflicts stay untouched.",
+            "Focus preview": "Hide setup to give the preview more space. Ctrl+Shift+F.",
+            "Edit selection": "Open a spacious editor for one or more selected items. Double-click or Enter also works.",
+            "Include page": "Include eligible items on this page only.",
+            "Exclude page": "Leave items on this page untouched.",
+            "Export CSV": "Save the full preview or result report, including hidden pages.",
+            "Cancel": "Stop safely after the current operation. Completed moves remain recoverable.",
+        }
+        if text in tips:
+            HoverTip(button, tips[text])
+        button.bind("<Return>", lambda e: button.invoke())
+        button.bind("<FocusIn>", lambda e: button.configure(border_width=2))
+        button.bind("<FocusOut>", lambda e: button.configure(border_width=1))
+        return button
 
     def card(self, parent, **kwargs):
         return ctk.CTkFrame(
@@ -143,7 +389,7 @@ class AegisAgentApp(ctk.CTk):
         return frame
 
     def create_sidebar(self):
-        rail = ctk.CTkFrame(self, width=180, corner_radius=0, fg_color="#121F35")
+        rail = ctk.CTkFrame(self, width=160, corner_radius=0, fg_color=CARD)
         rail.grid(row=0, column=0, rowspan=2, sticky="nsew")
         rail.grid_propagate(False)
         rail.grid_columnconfigure(0, weight=1)
@@ -160,8 +406,8 @@ class AegisAgentApp(ctk.CTk):
             width=44,
             height=44,
         ).pack(side="left")
-        self.label(logo, " aegis", "h2", "#FFFFFF").pack(side="left", padx=5)
-        self.label(rail, "FILE ORGANIZER", "small", "#8194B4").grid(
+        self.label(logo, " aegis", "h2", TEXT).pack(side="left", padx=5)
+        self.label(rail, "FILE ORGANIZER", "small", MUTED).grid(
             row=1, column=0, sticky="w", padx=22, pady=(0, 12)
         )
         self.nav = {}
@@ -180,26 +426,26 @@ class AegisAgentApp(ctk.CTk):
                 height=44,
                 corner_radius=8,
                 fg_color="transparent",
-                hover_color="#233752",
-                text_color="#AFC0DA",
+                hover_color=SOFT,
+                text_color=TEXT,
                 font=self.fonts["bold"],
                 command=lambda name=name: self.switch_view(name),
             )
             button.grid(row=row, column=0, padx=12, pady=4, sticky="ew")
             self.nav[name] = button
-        foot = ctk.CTkFrame(rail, fg_color="#1C2D47", corner_radius=10)
+        foot = ctk.CTkFrame(rail, fg_color=SOFT, corner_radius=10)
         foot.grid(row=6, column=0, padx=13, pady=18, sticky="ew")
-        self.label(foot, "You stay in control.", "bold", "#EAF0FF").pack(
+        self.label(foot, "In your control", "bold", TEXT).pack(
             anchor="w", padx=12, pady=(13, 5)
         )
         self.label(
             foot,
             "Preview every move.\nKeep an undo trail.",
             "small",
-            "#A8B9D2",
+            MUTED,
             justify="left",
         ).pack(anchor="w", padx=12, pady=(0, 13))
-        self.label(rail, f"AEGIS  /  {APP_VERSION}", "small", "#7186A6").grid(
+        self.label(rail, f"AEGIS  /  {APP_VERSION}", "small", MUTED).grid(
             row=7, column=0, padx=22, pady=(0, 20), sticky="w"
         )
 
@@ -207,130 +453,144 @@ class AegisAgentApp(ctk.CTk):
         view = ctk.CTkFrame(self.body, fg_color="transparent")
         self.views["Workspace"] = view
         view.grid_columnconfigure(0, weight=1)
-        view.grid_rowconfigure(4, weight=1)
-        self.page_header(
-            view,
-            "YOUR FILES, IN ORDER",
-            "A calmer workspace.",
-            "Choose a folder. Review the plan. Make room for what matters.",
-        ).grid(row=0, column=0, sticky="ew", pady=(0, 16))
-        folder = self.card(view)
-        folder.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        view.grid_rowconfigure(1, weight=1)
+        folder = self.folder_card = self.card(view)
+        folder.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         folder.grid_columnconfigure(0, weight=1)
-        self.label(folder, "WORKING FOLDER", "small", MUTED).grid(
-            row=0, column=0, padx=18, pady=(10, 0), sticky="w"
+        self.folder_label = self.label(folder, "Choose a folder", "h2", anchor="w")
+        self.folder_label.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 0))
+        self.folder_path = ctk.CTkEntry(
+            folder, height=28, fg_color=BG, border_width=0, text_color=TEXT
         )
-        self.folder_label = self.label(folder, "", "bold", anchor="w")
-        self.folder_label.grid(row=1, column=0, padx=18, pady=(0, 10), sticky="ew")
+        self.folder_path.grid(row=1, column=0, sticky="ew", padx=16, pady=4)
+        self.folder_state = self.label(
+            folder, "No folder selected", "small", MUTED, anchor="w"
+        )
+        self.folder_state.grid(
+            row=2, column=0, columnspan=3, sticky="ew", padx=16, pady=(0, 10)
+        )
         self.folder_button = self.button(
-            folder, "Choose folder", self.change_target_folder, width=124
+            folder, "Choose folder", self.change_target_folder, width=115
         )
-        self.folder_button.grid(row=0, column=1, rowspan=2, padx=(8, 12), pady=14)
+        self.folder_button.grid(row=0, column=1, rowspan=2, padx=8)
         self.recent_menu = ctk.CTkOptionMenu(
             folder,
             values=["Recent folders"],
-            width=135,
+            width=130,
             fg_color=SOFT,
             button_color=SOFT,
-            button_hover_color=("#DBE5FD", "#344D75"),
             text_color=TEXT,
-            font=self.fonts["body"],
             command=self.choose_recent,
         )
-        self.recent_menu.grid(row=0, column=2, rowspan=2, padx=(0, 16), pady=14)
+        self.recent_menu.grid(row=0, column=2, rowspan=2, padx=(0, 12))
         self.control_widgets.extend([self.folder_button, self.recent_menu])
         self.refresh_recent()
-        mode = ctk.CTkFrame(view, fg_color="transparent")
-        mode.grid(row=2, column=0, sticky="ew", pady=(0, 12))
-        self.label(mode, "Organize by", "bold").pack(side="left", padx=(0, 12))
+        mode = self.mode_row = self.card(view)
+        mode.grid(row=1, column=1, sticky="nsew", padx=(12, 0))
+        mode.configure(width=220)
+        mode.grid_propagate(False)
+        mode.grid_columnconfigure(0, weight=1)
+        self.label(mode, "Organization settings", "bold").grid(
+            row=0, column=0, sticky="w", padx=14, pady=(16, 14)
+        )
+        self.label(mode, "What to organize", "small", MUTED).grid(
+            row=1, column=0, sticky="w", padx=14
+        )
+        self.task = ctk.CTkOptionMenu(
+            mode,
+            values=list(TASKS),
+            command=self.task_changed,
+            width=190,
+            fg_color=SOFT,
+            button_color=BLUE,
+            text_color=TEXT,
+        )
+        self.task.set(self.settings.get("task", "Files only"))
+        self.task.grid(row=2, column=0, padx=14, pady=(6, 16), sticky="ew")
+        self.label(mode, "Organize by", "small", MUTED).grid(
+            row=3, column=0, sticky="w", padx=14
+        )
         self.strategy = ctk.CTkOptionMenu(
             mode,
             values=["Smart sessions", "File type", "By month", "Gemini assisted"],
-            width=172,
-            fg_color=CARD,
-            button_color=BLUE,
-            button_hover_color=HOVER,
-            text_color=TEXT,
-            font=self.fonts["body"],
             command=self.strategy_changed,
+            width=190,
+            fg_color=SOFT,
+            button_color=BLUE,
+            text_color=TEXT,
         )
         self.strategy.set(self.settings.get("strategy", "Smart sessions"))
-        self.strategy.pack(side="left")
-        self.mode_hint = self.label(mode, "", "small", MUTED)
-        self.mode_hint.pack(side="left", padx=12)
-        self.analyze_button = self.button(
-            mode, "Analyze folder", self.run_analysis, primary=True, width=145
+        self.strategy.grid(row=4, column=0, padx=14, pady=6, sticky="ew")
+        self.mode_hint = self.label(
+            mode, "", "small", MUTED, wraplength=185, justify="left"
         )
-        self.analyze_button.pack(side="right")
-        self.control_widgets.extend([self.strategy, self.analyze_button])
-        self.metrics = []
-        metrics = ctk.CTkFrame(view, fg_color="transparent")
-        metrics.grid(row=3, column=0, sticky="ew", pady=(0, 12))
-        for index, (name, note) in enumerate(
-            [
-                ("FILES IN PREVIEW", "Top-level files only"),
-                ("READY TO MOVE", "Included in this run"),
-                ("NEEDS ATTENTION", "Suggestions or conflicts"),
-                ("DUPLICATES", "Kept for your review"),
-            ]
-        ):
-            metrics.grid_columnconfigure(index, weight=1, uniform="metric")
-            card = self.card(metrics)
-            card.grid(
-                row=0,
-                column=index,
-                sticky="ew",
-                padx=(0 if index == 0 else 5, 0 if index == 3 else 5),
-            )
-            self.label(card, name, "small", MUTED).pack(
-                anchor="w", padx=14, pady=(10, 0)
-            )
-            number = self.label(card, "—", "metric", BLUE if index == 1 else TEXT)
-            number.pack(anchor="w", padx=14)
-            self.label(card, note, "small", MUTED).pack(
-                anchor="w", padx=14, pady=(0, 9)
-            )
-            self.metrics.append(number)
+        self.mode_hint.grid(row=5, column=0, padx=14, pady=(0, 14), sticky="w")
+        self.label(
+            mode,
+            "Folders keep their contents.\nReview every move before\napplying the plan.",
+            "small",
+            MUTED,
+            justify="left",
+        ).grid(row=6, column=0, padx=14, pady=14, sticky="w")
+        self.control_widgets.extend([self.task, self.strategy])
         panel = self.card(view)
-        panel.grid(row=4, column=0, sticky="nsew")
-        panel.grid_rowconfigure(2, weight=1)
+        panel.grid(row=1, column=0, sticky="nsew")
+        panel.grid_rowconfigure(3, weight=1)
         panel.grid_columnconfigure(0, weight=1)
         toolbar = ctk.CTkFrame(panel, fg_color="transparent")
-        toolbar.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 8))
-        self.label(toolbar, "Organization preview", "h2").pack(side="left")
+        toolbar.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        self.preview_title = self.label(toolbar, "Organization preview", "h2")
+        self.preview_title.pack(side="left")
+        self.analyze_button = self.button(
+            toolbar, "Analyze folder", self.run_analysis, primary=True, width=126
+        )
+        self.analyze_button.pack(side="right", padx=(8, 0))
+        self.control_widgets.append(self.analyze_button)
+        self.focus_button = self.button(
+            toolbar, "Hide settings", self.toggle_focus, width=108
+        )
+        self.focus_button.pack(side="right")
+        filters = ctk.CTkFrame(panel, fg_color="transparent")
+        filters.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.preview_summary = self.label(
+            panel,
+            "Select a folder, then analyze to preview changes.",
+            "small",
+            MUTED,
+            anchor="w",
+        )
+        self.preview_summary.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.filter = ctk.CTkOptionMenu(
+            filters,
+            values=["All items", "Attention", "Duplicates", "Excluded"],
+            command=lambda v: self.reset_page(),
+            width=110,
+            fg_color=SOFT,
+            button_color=BLUE,
+            text_color=TEXT,
+        )
+        self.filter.set("All items")
+        self.filter.pack(side="left")
         self.search_var = tk.StringVar()
+        self.label(filters, "Search", "small", MUTED).pack(side="left", padx=(10, 5))
         self.search = ctk.CTkEntry(
-            toolbar,
+            filters,
             textvariable=self.search_var,
-            placeholder_text="Search files or folders · Ctrl+F",
-            width=250,
+            width=120,
+            height=30,
             fg_color=BG,
             border_color=BORDER,
-            height=32,
         )
-        self.search.pack(side="right")
+        self.search.pack(side="left", fill="x", expand=True)
+        self.clear_button = self.button(filters, "Clear", self.clear_filters, width=52)
+        self.clear_button.pack(side="left", padx=(6, 0))
         self.search_var.trace_add("write", lambda *args: self.schedule_render())
-        filters = ctk.CTkFrame(panel, fg_color="transparent")
-        filters.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
-        self.filter = ctk.CTkSegmentedButton(
-            filters,
-            values=["All files", "Attention", "Duplicates", "Excluded"],
-            command=lambda v: self.reset_page(),
-            font=self.fonts["small"],
-            text_color=TEXT,
-            selected_color=SOFT,
-            selected_hover_color=SOFT,
-            unselected_color=CARD,
-            unselected_hover_color=SOFT,
+        self.edit_button = self.button(
+            filters, "Details / edit", self.open_editor, width=104
         )
-        self.filter.set("All files")
-        self.filter.pack(side="left")
-        self.export_button = self.button(
-            filters, "Export CSV", self.export_plan, width=94
-        )
-        self.export_button.pack(side="right")
+        self.edit_button.pack(side="right", padx=(8, 0))
         center = ctk.CTkFrame(panel, fg_color="transparent")
-        center.grid(row=2, column=0, sticky="nsew", padx=12)
+        center.grid(row=3, column=0, sticky="nsew", padx=12)
         center.grid_columnconfigure(0, weight=1)
         center.grid_rowconfigure(0, weight=1)
         table_frame = ctk.CTkFrame(center, fg_color=CARD, corner_radius=0)
@@ -346,7 +606,7 @@ class AegisAgentApp(ctk.CTk):
         )
         for key, title, width in [
             ("include", "Use", 40),
-            ("name", "File name", 180),
+            ("name", "File / folder name", 180),
             ("destination", "Destination folder", 190),
             ("size", "Size", 70),
             ("status", "Review", 104),
@@ -372,6 +632,10 @@ class AegisAgentApp(ctk.CTk):
         self.tree.bind("<<TreeviewSelect>>", self.inspect_selection)
         self.tree.bind("<Button-1>", self.on_table_click)
         self.tree.bind("<space>", lambda e: self.toggle_selected())
+        self.tree.bind("<Double-1>", self.open_editor)
+        self.tree.bind("<Return>", self.open_editor)
+        self.tree.bind("<Control-a>", self.select_page)
+        self.tree.bind("<Button-3>", self.context_menu)
         self.empty = ctk.CTkFrame(table_frame, fg_color=CARD, corner_radius=0)
         self.empty_title = self.label(self.empty, "A fresh start for your files.", "h2")
         self.empty_title.pack(pady=(22, 8))
@@ -381,51 +645,22 @@ class AegisAgentApp(ctk.CTk):
             self.empty, "Choose a folder", self.change_target_folder, primary=True
         )
         self.empty_action.pack(pady=(0, 20))
-        inspector = ctk.CTkScrollableFrame(
-            center, width=220, fg_color=BG, corner_radius=8
+        # Details are presented in a dedicated dialog, never a narrow scrolling pane.
+        self.destination_var = tk.StringVar()
+        self.export_button = self.button(
+            mode, "Export preview CSV", self.export_plan, width=190
         )
-        inspector.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        self.label(inspector, "FILE DETAILS", "small", MUTED).pack(
-            anchor="w", padx=10, pady=(12, 10)
-        )
-        self.detail_name = self.label(
-            inspector, "Select a file", "bold", wraplength=190, justify="left"
-        )
-        self.detail_name.pack(anchor="w", padx=10, pady=(0, 7))
-        self.detail_meta = self.label(
-            inspector, "", "small", MUTED, justify="left", wraplength=190
-        )
-        self.detail_reason = self.label(
-            inspector, "", color=MUTED, wraplength=190, justify="left"
-        )
-        self.label(inspector, "Destination folder", "small", MUTED).pack(
-            anchor="w", padx=10
-        )
-        self.dest_entry = ctk.CTkEntry(
-            inspector, height=32, width=190, fg_color=CARD, border_color=BORDER
-        )
-        self.dest_entry.pack(fill="x", padx=8, pady=(5, 8))
-        for name, text, command in [
-            ("apply_button", "Apply to selection", self.update_file_destination),
-            ("toggle_button", "Include / exclude", self.toggle_selected),
-            ("reveal_button", "Show folder in Explorer", self.reveal_selection),
-        ]:
-            button = self.button(inspector, text, command, width=190)
-            button.pack(fill="x", padx=8, pady=(0, 8))
-            setattr(self, name, button)
-        self.detail_meta.pack(anchor="w", padx=10, pady=(8, 10))
-        self.detail_reason.pack(anchor="w", padx=10, pady=(0, 12))
-        self.control_widgets.extend(
-            [self.apply_button, self.toggle_button, self.dest_entry]
-        )
+        self.export_button.grid(row=7, column=0, padx=14, pady=8, sticky="ew")
         bottom = ctk.CTkFrame(panel, fg_color="transparent")
-        bottom.grid(row=3, column=0, sticky="ew", padx=16, pady=8)
+        bottom.grid(row=4, column=0, sticky="ew", padx=12, pady=8)
+        self.bulk_buttons = []
         for text, value in [("Include page", True), ("Exclude page", False)]:
             button = self.button(
-                bottom, text, lambda value=value: self.set_visible(value), width=100
+                bottom, text, lambda value=value: self.set_visible(value), width=114
             )
             button.pack(side="left", padx=(0, 6))
             self.control_widgets.append(button)
+            self.bulk_buttons.append(button)
         self.next_button = self.button(
             bottom, "Next", lambda: self.change_page(1), width=54
         )
@@ -437,11 +672,11 @@ class AegisAgentApp(ctk.CTk):
         )
         self.prev_button.pack(side="right")
         actions = ctk.CTkFrame(view, fg_color="transparent")
-        actions.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+        actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.selection_summary = self.label(actions, "", color=MUTED)
         self.selection_summary.pack(side="left")
         self.execute_button = self.button(
-            actions, "Organize files", self.run_execution, primary=True, width=164
+            actions, "Organize items", self.run_execution, primary=True, width=164
         )
         self.execute_button.pack(side="right")
         self.undo_button = self.button(actions, "Undo latest", self.run_undo, width=102)
@@ -487,7 +722,7 @@ class AegisAgentApp(ctk.CTk):
             "Choose a light, dark, or system-matched workspace.",
             color=MUTED,
         ).pack(anchor="w", padx=22)
-        self.theme_menu = ctk.CTkSegmentedButton(
+        self.theme_menu = ChoiceBar(
             appearance,
             values=["Light", "Dark", "System"],
             command=self.change_theme,
@@ -500,6 +735,23 @@ class AegisAgentApp(ctk.CTk):
         )
         self.theme_menu.set(self.settings.get("theme", "Light"))
         self.theme_menu.pack(anchor="w", padx=22, pady=18)
+        self.label(appearance, "Color theme", "bold").pack(
+            anchor="w", padx=22, pady=(0, 8)
+        )
+        self.accent_menu = ChoiceBar(
+            appearance,
+            values=list(PALETTES),
+            command=self.change_palette,
+            font=self.fonts["body"],
+        )
+        self.accent_menu.set(self.settings.get("accent", "Ocean"))
+        self.accent_menu.pack(anchor="w", padx=22, pady=(0, 12))
+        self.label(
+            appearance,
+            "Ocean blue · Emerald green · Violet · Warm amber. Changes apply instantly.",
+            "small",
+            MUTED,
+        ).pack(anchor="w", padx=22, pady=(0, 18))
         rules = self.card(view)
         rules.pack(fill="x", pady=(0, 14))
         self.label(rules, "Analysis rules", "h2").pack(
@@ -566,7 +818,7 @@ class AegisAgentApp(ctk.CTk):
         )
         self.label(
             about,
-            "No automatic deletion. No background moving. No recursive scanning.\nExisting files are never overwritten. Recovery records are saved before each move.",
+            "No automatic deletion. No background moving. Folder contents stay together.\nFolders are inspected for safety. Existing items are never merged or overwritten.",
             color=MUTED,
             justify="left",
         ).pack(anchor="w", padx=22, pady=(0, 15))
@@ -593,14 +845,13 @@ class AegisAgentApp(ctk.CTk):
         self.cancel_button = self.button(bar, "Cancel", self.cancel_operation, width=70)
         self.cancel_button.grid(row=0, column=2, padx=(0, 18), pady=5)
         self.cancel_button.configure(state="disabled")
+        self.cancel_button.grid_remove()
+        self.progress.grid_remove()
 
     def setup_table_style(self):
         dark = ctk.get_appearance_mode() == "Dark"
-        bg, fg, border = (
-            ("#1B2536", "#E4ECF8", "#334156")
-            if dark
-            else ("#FFFFFF", "#25344B", "#E1E7EF")
-        )
+        index = 1 if dark else 0
+        bg, fg, border = CARD[index], TEXT[index], BORDER[index]
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure(
@@ -610,40 +861,38 @@ class AegisAgentApp(ctk.CTk):
             foreground=fg,
             rowheight=36,
             borderwidth=0,
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
         )
         style.configure(
             "Aegis.Treeview.Heading",
-            background="#253247" if dark else "#F1F4F9",
-            foreground="#B6C6DB" if dark else "#60718A",
-            font=("Segoe UI", 9, "bold"),
+            background=SOFT[index],
+            foreground=TEXT[index],
+            font=("Segoe UI", 10, "bold"),
             padding=(8, 10),
             borderwidth=0,
             relief="flat",
         )
         style.map(
             "Aegis.Treeview",
-            background=[("selected", "#2C4B7A" if dark else "#E7EFFF")],
-            foreground=[("selected", "#FFFFFF" if dark else "#1949B6")],
+            background=[("selected", BLUE)],
+            foreground=[("selected", "#FFFFFF")],
         )
         style.map("Aegis.Treeview.Heading", background=[("active", border)])
         for tag, color in [
             ("attention", "#F1C26C" if dark else "#98620C"),
-            ("excluded", "#8A9AAF" if dark else "#8994A3"),
+            ("excluded", "#B0BED0" if dark else "#61718A"),
             ("moved", "#65D4B2" if dark else "#14735C"),
         ]:
             self.tree.tag_configure(tag, foreground=color)
-        self.tree.tag_configure(
-            "alternate", background="#202C3F" if dark else "#F9FBFE"
-        )
+        self.tree.tag_configure("alternate", background=BG[index])
 
     def switch_view(self, name):
         self.current_view = name
         for key, view in self.views.items():
             view.grid_remove()
             self.nav[key].configure(
-                fg_color="#2A4370" if key == name else "transparent",
-                text_color="#FFFFFF" if key == name else "#AFC0DA",
+                fg_color=BLUE if key == name else "transparent",
+                text_color="#FFFFFF" if key == name else TEXT,
             )
         self.views[name].grid(row=0, column=0, sticky="nsew")
         if name == "History":
@@ -651,6 +900,19 @@ class AegisAgentApp(ctk.CTk):
 
     def notify(self, text):
         self.status_label.configure(text=text)
+        lower = text.lower()
+        color = (
+            ("#8A5300", "#FFD18A")
+            if any(word in lower for word in ("error", "stopped", "conflict", "cancel"))
+            else (
+                ("#106747", "#7FE2BD")
+                if any(
+                    word in lower for word in ("complete", "saved", "exported", "ready")
+                )
+                else TEXT
+            )
+        )
+        self.status_label.configure(text_color=color)
 
     def focus_search(self, event=None):
         self.switch_view("Workspace")
@@ -665,6 +927,46 @@ class AegisAgentApp(ctk.CTk):
         self.settings["theme"] = value
         self.persist()
         self.setup_table_style()
+        self.notify(f"{value} appearance applied")
+
+    def change_palette(self, value):
+        old = (BLUE, HOVER, SOFT, BG, CARD)
+        set_palette(value)
+        replacements = list(zip(old, (BLUE, HOVER, SOFT, BG, CARD)))
+
+        def visit(widget):
+            for option in (
+                "fg_color",
+                "bg_color",
+                "text_color",
+                "border_color",
+                "hover_color",
+                "progress_color",
+                "button_color",
+                "button_hover_color",
+            ):
+                try:
+                    current = widget.cget(option)
+                    for before, after in replacements:
+                        if current == before or (
+                            isinstance(current, (list, tuple))
+                            and isinstance(before, (list, tuple))
+                            and tuple(current) == tuple(before)
+                        ):
+                            widget.configure(**{option: after})
+                            break
+                except (ValueError, tk.TclError, AttributeError):
+                    pass
+            for child in widget.winfo_children():
+                visit(child)
+            if isinstance(widget, ChoiceBar):
+                widget.refresh()
+
+        visit(self)
+        self.settings["accent"] = value
+        self.persist()
+        self.setup_table_style()
+        self.notify(f"{value} theme applied · Your preview is preserved")
 
     def save_preferences(self):
         self.settings["duplicates"] = self.duplicate_var.get()
@@ -681,14 +983,64 @@ class AegisAgentApp(ctk.CTk):
             "Gemini assisted": "Optional AI · API key in Preferences",
         }
         self.mode_hint.configure(text=hints.get(value, ""))
+        previous = self.settings.get("strategy", "Smart sessions")
+        if (
+            persist
+            and value != previous
+            and self.organization_plan
+            and self.phase == "preview"
+        ):
+            if not messagebox.askyesno(
+                "Replace preview?",
+                "Changing the grouping clears your current preview and edits. Continue?",
+            ):
+                self.strategy.set(previous)
+                return
         self.settings["strategy"] = value
         if persist:
+            self.organization_plan, self.warnings = [], []
+            self.phase = "empty"
+            self.clear_filters()
             self.persist()
             self.notify("Mode changed · Analyze again to create a new preview")
 
+    def task_changed(self, value, persist=True):
+        previous = self.settings.get("task", "Files only")
+        if persist and self.organization_plan and self.phase == "preview":
+            if not messagebox.askyesno(
+                "Change organization task?",
+                "Changing tasks clears the current preview. No items will be moved. Continue?",
+            ):
+                self.task.set(previous)
+                return
+        self.settings["task"] = value
+        if persist:
+            self.persist()
+            self.organization_plan, self.warnings = [], []
+            self.phase = "empty"
+            self.clear_filters()
+        self.configure_task_controls()
+        if persist:
+            self.notify(f"{value} selected · Analyze to build a new preview")
+
+    def configure_task_controls(self):
+        if self.task.get() == "Files only":
+            self.strategy.configure(
+                values=["Smart sessions", "File type", "By month", "Gemini assisted"],
+                state="disabled" if self.busy else "normal",
+            )
+            self.strategy.set(self.settings.get("strategy", "Smart sessions"))
+            self.strategy_changed(self.strategy.get(), persist=False)
+        else:
+            self.strategy.configure(values=["Topic categories"], state="disabled")
+            self.strategy.set("Topic categories")
+            self.mode_hint.configure(text="Resumes · Company Applications · Software")
+
     def refresh_recent(self):
         self.recent_paths = [
-            p for p in self.settings.get("recent_folders", []) if Path(p).is_dir()
+            p
+            for p in self.settings.get("recent_folders", [])
+            if isinstance(p, str) and Path(p).is_dir()
         ][:7]
         self.recent_menu.configure(
             values=["Recent folders"]
@@ -723,7 +1075,7 @@ class AegisAgentApp(ctk.CTk):
             and self.phase == "preview"
             and not messagebox.askyesno(
                 "Replace preview?",
-                "Changing folders clears this preview. No files will be moved. Continue?",
+                "Changing folders clears this preview. No items will be moved. Continue?",
             )
         ):
             return
@@ -733,21 +1085,72 @@ class AegisAgentApp(ctk.CTk):
             p for p in self.settings.get("recent_folders", []) if p != str(path)
         ][:6]
         self.persist()
-        self.organization_plan = []
+        self.organization_plan, self.warnings = [], []
         self.phase = "empty"
         self.search_var.set("")
-        self.filter.set("All files")
+        self.filter.set("All items")
         self.refresh_recent()
         self.update_folder_label()
         self.render_plan()
         self.notify("Folder selected · Analyze to see a preview")
 
     def update_folder_label(self):
-        text = str(self.target_dir) if self.target_dir else "Choose a folder to begin"
-        self.folder_label.configure(text=text if len(text) < 80 else "…" + text[-77:])
+        self.folder_label.configure(
+            text=(
+                f"Selected folder: {self.target_dir.name}"
+                if self.target_dir
+                else "Choose a folder to begin"
+            )
+        )
+        self.folder_path.configure(state="normal")
+        self.folder_path.delete(0, "end")
+        self.folder_path.insert(
+            0, str(self.target_dir) if self.target_dir else "No folder selected"
+        )
+        self.folder_path.configure(state="readonly")
         self.folder_button.configure(
             text="Change folder" if self.target_dir else "Choose folder"
         )
+        self.update_folder_status()
+
+    def update_folder_status(self):
+        if not self.target_dir:
+            text = "No folder selected"
+        elif self.busy:
+            text = "Working on this folder…"
+        elif self.phase == "empty":
+            text = "Selected · Not analyzed yet — click Analyze folder"
+            if (self.target_dir / JOURNAL).exists():
+                text = "Previous organization session found · Analyze to check for new items"
+        elif self.phase == "result":
+            moved = sum(i["status"] == "Moved" for i in self.organization_plan)
+            pending = sum(i["status"] != "Moved" for i in self.organization_plan)
+            failed = any(
+                i["status"] in {"Skipped", "Not moved", "Conflict"}
+                for i in self.organization_plan
+            )
+            prefix = "Organization needs review" if failed else "Organization complete"
+            text = f"{prefix} · {moved} moved · {pending} left in place"
+        elif self.warnings:
+            text = "Analysis incomplete · Some items could not be checked — review warnings"
+        elif (
+            not self.organization_plan
+            and self.task.get() != "Files only"
+            and any(
+                isinstance(name, str) and (self.target_dir / name).is_dir()
+                for name in load_json(self.target_dir / ".aegis-categories.json", [])
+            )
+        ):
+            text = "Already organized for this task · No eligible items remain at the top level"
+        elif not self.organization_plan:
+            text = "No eligible items for this task · Excluded files and existing categories stay in place"
+        elif self.ready_items():
+            text = f"Preview ready · {len(self.ready_items())} items ready to organize · Nothing moved yet"
+        else:
+            text = "Review needed · No items selected to move — check excluded items and conflicts"
+        if self.cancel_event.is_set() and self.phase == "result":
+            text = text.replace("Organization complete", "Organization stopped")
+        self.folder_state.configure(text=text)
 
     def post(self, callback):
         self.events.put(callback)
@@ -772,7 +1175,10 @@ class AegisAgentApp(ctk.CTk):
         if value and self.busy:
             done, total, message = value
             self.notify(message[:120])
-            self.progress.set(done / total if total else 0)
+            if total:
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+                self.progress.set(done / total)
         if ctk.get_appearance_mode() != self.last_theme:
             self.last_theme = ctk.get_appearance_mode()
             self.setup_table_style()
@@ -782,9 +1188,13 @@ class AegisAgentApp(ctk.CTk):
         if self.busy:
             return
         self.busy = True
+        self.progress.configure(mode="indeterminate")
+        self.progress.start()
         self.cancel_event.clear()
         self.notify(label)
         self.cancel_button.configure(state="normal", text="Cancel")
+        self.cancel_button.grid()
+        self.progress.grid()
         for widget in self.control_widgets:
             widget.configure(state="disabled")
         self.update_actions()
@@ -797,7 +1207,7 @@ class AegisAgentApp(ctk.CTk):
                 self.post(
                     lambda: self.finish_worker(
                         lambda result: self.notify(
-                            "Analysis cancelled · No files were moved"
+                            "Analysis cancelled · No items were moved"
                         ),
                         None,
                     )
@@ -812,11 +1222,16 @@ class AegisAgentApp(ctk.CTk):
 
     def finish_worker(self, complete, result):
         self.busy = False
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
         with self.progress_lock:
             self.pending_progress = None
         for widget in self.control_widgets:
             widget.configure(state="normal")
+        self.configure_task_controls()
         self.cancel_button.configure(state="disabled", text="Cancel")
+        self.cancel_button.grid_remove()
+        self.progress.grid_remove()
         self.progress.set(0)
         complete(result)
         self.update_actions()
@@ -880,6 +1295,7 @@ class AegisAgentApp(ctk.CTk):
         self.switch_view("Workspace")
         root = self.target_dir
         options = dict(
+            task=self.task.get(),
             strategy=strategy,
             exclusions=self.settings.get("exclusions", ".ini, .tmp, .sys, .lnk"),
             duplicates=self.settings.get("duplicates", True),
@@ -891,22 +1307,22 @@ class AegisAgentApp(ctk.CTk):
         self.start_worker(
             lambda: analyze(root, **options),
             self.analysis_done,
-            "Analyzing folder · No files will be moved",
+            "Analyzing folder · No items will be moved",
         )
 
     def analysis_done(self, result):
         self.organization_plan, self.warnings = result
         self.phase = "preview"
         self.page = 0
-        self.filter.set("All files")
+        self.filter.set("All items")
         self.search_var.set("")
         self.render_plan()
         self.notify(
-            f"Preview ready · {len(self.organization_plan):,} files · Review before organizing"
+            f"Preview ready · {len(self.organization_plan):,} items · Review before organizing"
         )
         if self.warnings:
             messagebox.showwarning(
-                "Some files could not be analyzed", "\n".join(self.warnings[:15])
+                "Some items could not be analyzed", "\n".join(self.warnings[:15])
             )
 
     def schedule_render(self):
@@ -996,7 +1412,12 @@ class AegisAgentApp(ctk.CTk):
                 iid=str(index),
                 values=(
                     "✓" if item.get("included", True) else "—",
-                    item["record"].name,
+                    (
+                        "[Folder] "
+                        if getattr(item["record"], "kind", "file") == "folder"
+                        else ""
+                    )
+                    + item["record"].name,
                     item["dest_folder"],
                     human_size(item["record"].size),
                     status,
@@ -1007,7 +1428,7 @@ class AegisAgentApp(ctk.CTk):
             if self.tree.exists(iid):
                 self.tree.selection_add(iid)
         self.page_label.configure(
-            text=f"{len(indices):,} files · {self.page+1} / {pages}"
+            text=f"{len(indices):,} items · {self.page+1} / {pages}"
         )
         self.prev_button.configure(state="normal" if self.page else "disabled")
         self.next_button.configure(
@@ -1020,10 +1441,23 @@ class AegisAgentApp(ctk.CTk):
             for item in self.organization_plan
         )
         duplicates = sum(item["duplicate"] for item in self.organization_plan)
-        for label, value in zip(
-            self.metrics, [total, len(ready), attention, duplicates]
-        ):
-            label.configure(text=f"{value:,}" if total else "—")
+        self.preview_title.configure(
+            text=(
+                "Organization results"
+                if self.phase == "result"
+                else "Organization preview"
+            )
+        )
+        self.preview_summary.configure(
+            text=(
+                f"{total:,} items · {len(ready):,} ready · {attention:,} need review · {duplicates:,} duplicates"
+                if total
+                else "Select a folder, then analyze to preview changes."
+            )
+        )
+        self.clear_button.configure(
+            state="normal" if term or choice != "All items" else "disabled"
+        )
         if not indices:
             self.empty.place(relx=0, rely=0.13, relwidth=0.98, relheight=0.84)
             if total:
@@ -1049,8 +1483,16 @@ class AegisAgentApp(ctk.CTk):
                 )
             else:
                 title, body = (
-                    "All clear.",
-                    "No eligible loose files were found.\nSubfolders and excluded files are left untouched.",
+                    (
+                        "Review analysis warnings"
+                        if self.warnings
+                        else "Nothing to move for this task"
+                    ),
+                    (
+                        "Some items could not be inspected. Check the warnings before retrying."
+                        if self.warnings
+                        else "Existing categories and excluded items stay in place.\nChoose another task or folder to continue."
+                    ),
                 )
                 self.empty_action.configure(
                     text="Choose another folder", command=self.change_target_folder
@@ -1064,7 +1506,7 @@ class AegisAgentApp(ctk.CTk):
 
     def clear_filters(self):
         self.search_var.set("")
-        self.filter.set("All files")
+        self.filter.set("All items")
         self.reset_page()
 
     def ready_items(self):
@@ -1077,11 +1519,12 @@ class AegisAgentApp(ctk.CTk):
     def update_actions(self):
         if not hasattr(self, "execute_button"):
             return
+        self.update_folder_status()
         ready = self.ready_items()
         can_move = bool(ready) and self.phase == "preview" and not self.busy
         self.execute_button.configure(
             state="normal" if can_move else "disabled",
-            text=f"Organize {len(ready):,} files" if ready else "Organize files",
+            text=f"Organize {len(ready):,} items" if ready else "Organize items",
         )
         if self.phase == "result":
             count = sum(item["status"] == "Moved" for item in self.organization_plan)
@@ -1090,7 +1533,7 @@ class AegisAgentApp(ctk.CTk):
             )
         else:
             self.selection_summary.configure(
-                text=f'{len(ready):,} selected · {human_size(sum(item["record"].size for item in ready))} · No files are deleted'
+                text=f'{len(ready):,} included · {human_size(sum(item["record"].size for item in ready))} · No files are deleted'
             )
         recoverable = bool(self.target_dir and (self.target_dir / JOURNAL).exists())
         self.undo_button.configure(
@@ -1100,33 +1543,41 @@ class AegisAgentApp(ctk.CTk):
             state="normal" if self.organization_plan and not self.busy else "disabled"
         )
         self.empty_action.configure(state="disabled" if self.busy else "normal")
+        for button in self.bulk_buttons:
+            button.configure(
+                state=(
+                    "normal"
+                    if self.visible_indices
+                    and self.phase == "preview"
+                    and not self.busy
+                    else "disabled"
+                )
+            )
+        self.analyze_button.configure(
+            state="disabled" if self.busy else "normal",
+            text="Refresh preview" if self.phase == "preview" else "Analyze folder",
+        )
+        self.edit_button.configure(
+            state=(
+                "normal" if self.selected_indices() and not self.busy else "disabled"
+            )
+        )
 
     def selected_indices(self):
         return [int(iid) for iid in self.tree.selection()]
 
+    def select_page(self, event=None):
+        self.tree.selection_set(self.tree.get_children())
+        return "break"
+
     def inspect_selection(self, event=None):
         indices = self.selected_indices()
-        if not indices:
-            self.detail_name.configure(text="Select a file")
-            self.detail_meta.configure(
-                text="Inspect its destination and\nwhy it was suggested."
-            )
-            self.detail_reason.configure(
-                text="Tip: Ctrl-click or Shift-click\nto edit multiple files together."
-            )
-            self.dest_entry.delete(0, "end")
-            return
-        item = self.organization_plan[indices[0]]
-        record = item["record"]
-        self.detail_name.configure(
-            text=record.name if len(indices) == 1 else f"{len(indices)} files selected"
+        self.edit_button.configure(
+            state="normal" if indices and not self.busy else "disabled"
         )
-        self.detail_meta.configure(
-            text=f'{human_size(record.size)} · {record.ext or "No extension"}\nModified {datetime.fromtimestamp(record.time):%d %b %Y, %H:%M}'
+        self.destination_var.set(
+            self.organization_plan[indices[0]]["dest_folder"] if indices else ""
         )
-        self.detail_reason.configure(text=item.get("error") or item["reason"])
-        self.dest_entry.delete(0, "end")
-        self.dest_entry.insert(0, item["dest_folder"])
 
     def on_table_click(self, event):
         if (
@@ -1138,6 +1589,168 @@ class AegisAgentApp(ctk.CTk):
                 self.tree.selection_set(iid)
                 self.toggle_selected()
                 return "break"
+
+    def open_editor(self, event=None):
+        indices = self.selected_indices()
+        if self.busy or not indices:
+            return "break"
+        if self.edit_dialog and self.edit_dialog.winfo_exists():
+            self.edit_dialog.lift()
+            return "break"
+        dialog = self.edit_dialog = ctk.CTkToplevel(self)
+        editable = self.phase == "preview"
+        dialog.title("Item details · Aegis")
+        scale = self._get_window_scaling()
+        x = max(
+            0,
+            min(
+                int(self.winfo_rootx() + (self.winfo_width() - 680 * scale) / 2),
+                int(self.winfo_screenwidth() - 680 * scale),
+            ),
+        )
+        y = max(
+            0,
+            min(
+                int(self.winfo_rooty() + (self.winfo_height() - 540 * scale) / 2),
+                int(self.winfo_screenheight() - 580 * scale),
+            ),
+        )
+        dialog.geometry(f"680x540+{x}+{y}")
+        dialog.minsize(620, 500)
+        dialog.resizable(True, True)
+        dialog.configure(fg_color=BG)
+        dialog.transient(self)
+        item = self.organization_plan[indices[0]]
+        self.label(
+            dialog, "Review destination" if editable else "Organization result", "h2"
+        ).pack(anchor="w", padx=28, pady=(28, 8))
+        self.label(
+            dialog,
+            (
+                item["record"].name
+                if len(indices) == 1
+                else f"{len(indices)} items selected"
+            ),
+            "bold",
+            wraplength=550,
+        ).pack(anchor="w", padx=28)
+        self.label(
+            dialog,
+            "Items keep their original names. Folders keep everything inside them.",
+            "small",
+            MUTED,
+            wraplength=550,
+        ).pack(anchor="w", padx=28, pady=(8, 24))
+        self.label(dialog, "Destination folder name", "bold").pack(anchor="w", padx=28)
+        self.editor_entry = ctk.CTkEntry(
+            dialog,
+            height=44,
+            font=self.fonts["body"],
+            fg_color=CARD,
+            border_color=BORDER,
+        )
+        self.editor_entry.pack(fill="x", padx=28, pady=8)
+        common = {self.organization_plan[i]["dest_folder"] for i in indices}
+        self.editor_entry.insert(0, item["dest_folder"] if len(common) == 1 else "")
+        if not editable:
+            self.editor_entry.configure(state="readonly")
+        self.editor_error = self.label(
+            dialog,
+            (
+                ""
+                if len(common) == 1
+                else "Multiple destinations selected. Enter a name to apply to all."
+            ),
+            "small",
+            MUTED,
+            wraplength=610,
+            justify="left",
+        )
+        self.editor_error.pack(anchor="w", padx=28)
+        for caption, path in (
+            ("Original path", item["record"].path),
+            (
+                "Destination path",
+                self.target_dir / item["dest_folder"] / item["record"].name,
+            ),
+        ):
+            self.label(
+                dialog,
+                caption if len(indices) == 1 else caption + " (first item)",
+                "small",
+                MUTED,
+            ).pack(anchor="w", padx=28)
+            entry = ctk.CTkEntry(
+                dialog, height=28, fg_color=CARD, border_width=0, text_color=TEXT
+            )
+            entry.insert(0, str(path))
+            entry.configure(state="readonly")
+            entry.pack(fill="x", padx=28, pady=(0, 4))
+        self.label(
+            dialog,
+            f"Status: {self.display_status(item)} · {human_size(item['record'].size)}\n{item.get('error') or item['reason']}",
+            "small",
+            MUTED,
+            wraplength=550,
+            justify="left",
+        ).pack(anchor="w", padx=28, pady=(0, 8))
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.pack(side="bottom", fill="x", padx=28, pady=28)
+        if editable:
+            self.button(
+                actions,
+                "Apply destination",
+                self.apply_editor_destination,
+                primary=True,
+            ).pack(side="right")
+        self.button(actions, "Close", self.close_editor).pack(side="right", padx=10)
+        dialog.protocol("WM_DELETE_WINDOW", self.close_editor)
+        dialog.bind("<Escape>", lambda event: self.close_editor())
+        if editable:
+            self.editor_entry.bind(
+                "<Return>", lambda event: self.apply_editor_destination()
+            )
+        dialog.after(
+            100,
+            lambda: (
+                (dialog.grab_set(), self.editor_entry.focus_set())
+                if dialog.winfo_exists()
+                else None
+            ),
+        )
+        return "break"
+
+    def apply_editor_destination(self):
+        self.destination_var.set(self.editor_entry.get())
+        if self.update_file_destination():
+            self.close_editor()
+
+    def close_editor(self):
+        if self.edit_dialog:
+            self.edit_dialog.grab_release()
+            self.edit_dialog.destroy()
+            self.edit_dialog = None
+
+    def context_menu(self, event):
+        if self.busy:
+            return
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+        menu = tk.Menu(self, tearoff=False)
+        state = "normal" if self.phase == "preview" else "disabled"
+        menu.add_command(label="Item details / edit…", command=self.open_editor)
+        menu.add_command(
+            label="Include / exclude", command=self.toggle_selected, state=state
+        )
+        menu.add_separator()
+        menu.add_command(label="Show in Explorer", command=self.reveal_selection)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def toggle_selected(self):
         if self.busy or self.phase != "preview":
@@ -1166,15 +1779,31 @@ class AegisAgentApp(ctk.CTk):
             return
         indices = self.selected_indices()
         if not indices:
-            self.notify("Select one or more files before editing a destination")
+            self.notify("Select one or more items before editing a destination")
             return
         try:
-            name = validate_folder(self.dest_entry.get().strip())
+            name = validate_folder(self.destination_var.get().strip())
             folder = self.target_dir / name
             if folder.resolve().parent != self.target_dir.resolve():
                 raise ValueError("The destination must stay inside the working folder.")
-        except ValueError as exc:
-            messagebox.showerror("Invalid folder name", str(exc))
+            if folder.exists() and is_link(folder):
+                raise ValueError("Choose a regular folder, not a link or junction.")
+            if any(
+                getattr(self.organization_plan[i]["record"], "kind", "file") == "folder"
+                and folder.resolve()
+                == self.organization_plan[i]["record"].path.resolve()
+                for i in indices
+            ):
+                raise ValueError(
+                    "A folder cannot be moved inside itself. Choose a different parent category."
+                )
+        except (ValueError, OSError) as exc:
+            if self.edit_dialog:
+                self.editor_error.configure(
+                    text=str(exc), text_color=("#9A3412", "#FDBA74")
+                )
+            else:
+                messagebox.showerror("Invalid folder name", str(exc))
             return
         for index in indices:
             item = self.organization_plan[index]
@@ -1190,7 +1819,8 @@ class AegisAgentApp(ctk.CTk):
                 included=not conflict,
             )
         self.render_plan()
-        self.notify(f"Destination updated for {len(indices)} files")
+        self.notify(f"Destination updated for {len(indices)} items")
+        return True
 
     def reveal_selection(self):
         indices = self.selected_indices()
@@ -1213,8 +1843,8 @@ class AegisAgentApp(ctk.CTk):
             return
         count = len({item["dest_folder"] for item in plan})
         if not messagebox.askyesno(
-            "Organize these files?",
-            f"Move {len(plan):,} files into {count:,} folders?\n\n{self.target_dir}\n\nExisting destinations will be skipped. You can undo this session in Recovery.",
+            "Organize these items?",
+            f"Move {len(plan):,} items into {count:,} folders?\n\n{self.target_dir}\n\nExisting destinations will be skipped. You can undo this session in Recovery.",
         ):
             return
         root = self.target_dir
@@ -1266,7 +1896,7 @@ class AegisAgentApp(ctk.CTk):
         )
         if errors:
             messagebox.showwarning(
-                "Some files stayed in place",
+                "Some items stayed in place",
                 "\n".join(errors[:12])
                 + "\n\nSelect a skipped file to see its reason, or export the full CSV report.",
             )
@@ -1296,12 +1926,12 @@ class AegisAgentApp(ctk.CTk):
 
     def undo_done(self, result):
         count, errors = result
-        self.organization_plan = []
+        self.organization_plan, self.warnings = [], []
         self.phase = "empty"
         self.render_plan()
         self.refresh_history()
         prefix = "Stopped safely" if self.cancel_event.is_set() else "Recovery complete"
-        self.notify(f"{prefix} · {count:,} files restored · {len(errors):,} conflicts")
+        self.notify(f"{prefix} · {count:,} items restored · {len(errors):,} conflicts")
         if errors:
             messagebox.showwarning(
                 "Recovery needs attention",
@@ -1360,7 +1990,9 @@ class AegisAgentApp(ctk.CTk):
         local = [
             item
             for item in history
-            if self.target_dir and item.get("target") == str(self.target_dir)
+            if isinstance(item, dict)
+            and self.target_dir
+            and item.get("target") == str(self.target_dir)
         ]
         if not local:
             self.label(
@@ -1370,7 +2002,7 @@ class AegisAgentApp(ctk.CTk):
             ).pack(anchor="w", padx=4)
         for item in reversed(local[-30:]):
             suffix = " · cancelled" if item.get("cancelled") else ""
-            text = f'{item.get("date", "")}    {item.get("action", "Organize")}    {item.get("files_moved",0)} files · {item.get("failures",0)} skipped{suffix}'
+            text = f'{item.get("date", "")}    {item.get("action", "Organize")}    {item.get("files_moved",0)} items · {item.get("failures",0)} skipped{suffix}'
             self.label(self.recovery_list, text, color=MUTED).pack(
                 anchor="w", padx=4, pady=4
             )
@@ -1400,9 +2032,10 @@ class AegisAgentApp(ctk.CTk):
                 writer = csv.writer(stream)
                 writer.writerow(
                     [
-                        "File",
+                        "Item",
+                        "Type",
                         "Source",
-                        "Destination folder",
+                        "Destination path",
                         "Bytes",
                         "Included",
                         "Status",
@@ -1413,8 +2046,13 @@ class AegisAgentApp(ctk.CTk):
                     writer.writerow(
                         [
                             cell(item["record"].name),
+                            getattr(item["record"], "kind", "file"),
                             cell(item["record"].path),
-                            cell(item["dest_folder"]),
+                            cell(
+                                self.target_dir
+                                / item["dest_folder"]
+                                / item["record"].name
+                            ),
                             item["record"].size,
                             item.get("included", True),
                             self.display_status(item),
