@@ -8,12 +8,14 @@ import sys
 import unicodedata
 
 from aegis_core import (
-    data_dir,
+    settings_path,
+    checked_root,
+    destination_error,
     fingerprint,
     folder_snapshot,
     is_link,
     validate_folder,
-    load_json,
+    load_categories,
 )
 
 TASKS = ("Files only", "Folders only", "Files & folders")
@@ -148,17 +150,13 @@ def analyze_folders(
 ):
     from aegis_analysis import analyze, AnalysisCancelled, category
 
-    root = Path(root).resolve()
+    root = checked_root(root)
     excluded = {p.strip().casefold() for p in exclusions.split(",") if p.strip()}
-    canonical = {words(name) for name in TOPICS}
-    canonical.update(
-        words(name)
-        for name in load_json(root / ".aegis-categories.json", [])
-        if isinstance(name, str)
-    )
+    canonical = {name.casefold() for name in TOPICS}
+    canonical.update(name.casefold() for name in load_categories(root))
     protected = [
         Path(sys.executable).resolve(),
-        data_dir().resolve(),
+        settings_path().resolve(),
         Path(__file__).resolve().parent,
     ]
     warnings, plan = [], []
@@ -191,29 +189,33 @@ def analyze_folders(
                     confidence=90 if inferred else 100,
                 )
     with os.scandir(root) as stream:
-        folders = sorted(
-            (
-                Path(entry.path)
-                for entry in stream
-                if entry.is_dir(follow_symlinks=False)
-            ),
-            key=lambda p: p.name.casefold(),
-        )
+        folders = []
+        for entry in stream:
+            checkpoint()
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(Path(entry.path))
+            except OSError as exc:
+                warnings.append(f"{entry.name}: {exc}")
+        folders.sort(key=lambda p: p.name.casefold())
     for index, path in enumerate(folders):
         checkpoint()
         if path.name.startswith(".") or path.name.casefold() in excluded:
             continue
-        if words(path.name) in canonical:
+        if path.name.casefold() in canonical:
             continue  # Existing parent categories stay in place on repeated runs.
-        if any(p == path.resolve() or path.resolve() in p.parents for p in protected):
-            warnings.append(f"{path.name}: application/settings folder left untouched")
-            continue
         if progress:
             progress(index, len(folders), f"Inspecting folder safely · {path.name}")
         try:
             if is_link(path):
                 warnings.append(
                     f"{path.name}: linked folder or junction left untouched"
+                )
+                continue
+            resolved = path.resolve()
+            if any(p == resolved or resolved in p.parents for p in protected):
+                warnings.append(
+                    f"{path.name}: application/settings folder left untouched"
                 )
                 continue
             record = FolderRecord(path, cancel)
@@ -243,16 +245,11 @@ def analyze_folders(
     for item in plan:
         item["topic_parent"] = True
         parent = root / validate_folder(item["dest_folder"])
-        destination = parent / item["record"].name
-        error = ""
-        if parent.resolve() in source_folders:
+        error = destination_error(root, item["dest_folder"], item["record"].name)
+        if parent in source_folders:
             error = "Parent category is also a folder in this preview; choose another parent or exclude it."
-        elif parent.resolve().parent != root or (parent.exists() and is_link(parent)):
-            error = "Parent category points outside the target or is linked."
-        elif destination.exists() or (parent.exists() and not parent.is_dir()):
-            error = (
-                "Destination already exists; folders are never merged or overwritten."
-            )
+        if item["record"].kind == "file":
+            item["included"] = not error
         item["status"] = "Conflict" if error else "Will Move"
         item["error"] = error
         if error:

@@ -1,6 +1,20 @@
-# Aegis 2.4 — logic review and improvement roadmap
+# Aegis 2.6 — logic review and improvement roadmap
 
-## Improvements implemented
+## Changes implemented in this review
+
+| Finding | Fix |
+| --- | --- |
+| A run that skipped every item during verification could displace the latest undo record | Start a journal only after a move passes verification. Stop subsequent moves if a journal append fails. |
+| An unrelated file or damaged record could be processed as recovery data | Restrict journal locations and validate records, path relationships, item types and signatures before restoring anything. |
+| A loose file could remain excluded after mixed mode reassigned it to a valid topic | Recalculate conflicts and inclusion using the final destination. |
+| Non-Latin custom categories could hide unrelated folders | Match saved names by case-folded text and validate the category list before planning. |
+| A filtered view could hide included items | Count off-page moves in the action bar and confirmation. Show actual moves and items left in place after execution. |
+| The selected task and destination could be unclear | Keep the mode visible in compact view, show a live path while editing and preserve edits when the current option is selected again. |
+| Download metadata could include credentials or a port | Use the hostname from supported web URLs only. |
+| A report could replace an item in the plan or leave a partial CSV | Prevent writes to planned items and replace reports atomically. |
+| A distribution could contain a stale or incomplete file | Compare the ZIP inventory and each file hash to the tested Windows build. |
+
+## Existing safeguards
 
 | Previous issue | Change |
 | --- | --- |
@@ -19,15 +33,17 @@
 | UI scaling could make the window taller than the display | Initial geometry accounts for Windows scaling |
 | UI and file intelligence were coupled | Separate UI, read-only analysis, and persistence/move modules |
 
-## Recommended next work, in priority order
+## Roadmap implementation in 2.6
 
-1. **Custom rule builder and saved presets.** Let users define conditions such as extension, filename pattern, date range, or size, with an explicit order and a preview of matching files. This offers predictable, reusable organization without network calls. Validate conflicting rules and keep manual approval as the default.
-2. **Content preview in the inspector.** Add bounded text and image previews, then optional PDF thumbnails. Do not execute or automatically launch unknown files. Decode large or malformed content in an isolated process with size/time limits.
-3. **Stronger recovery verification.** Optionally record content hashes for critical files so undo can detect changes that preserve size and timestamps. Persist successful restoration markers for clearer recovery progress. Hashing every file costs I/O, so expose the tradeoff.
-4. **Signed installer and upgrade flow.** Produce a signed per-user installer with uninstall registration and version-aware updates. Signing needs an owner-provided certificate. Test upgrades and clean installation on Windows 10/11 and ARM64 before expanding platform claims.
-5. **Saved and resumable plans.** Store a plan with source identities, selected rules, and target identity; revalidate everything on resume. Never assume paths still point to the same files after reboot, external edits, or drive reconnection.
-6. **Opt-in folder monitoring.** Notify when files settle after a download and propose a new preview. Do not automatically move files until a user explicitly enables and scopes that behavior. Avoid OneDrive placeholders and actively written files.
-7. **Accessibility and internationalization.** Validate keyboard focus order and screen-reader labels with assistive technologies; add high-contrast treatment and translations. CustomTkinter has accessibility limitations worth evaluating before deeper enterprise use.
+| Area | Implementation and boundaries |
+| --- | --- |
+| Custom rules | Ordered saved presets, condition validation, match samples, a filter for rule results and explicit review of conflicting destinations. |
+| Content preview | Opt-in, bounded text, image and first-page PDF rendering in a time- and memory-limited process. |
+| Recovery | Optional SHA-256 for loose files and folder contents, journal progress markers, retry support and an exclusive Windows folder lock. |
+| Distribution | Per-user MSI with Windows uninstall registration, upgrades, downgrade checks and verified payload extraction. The build can sign the EXE and MSI with an owner certificate. This build is unsigned. |
+| Resumable plans | One snapshot per folder. Resume compares the folder identity, inventory, nested metadata, duplicate state and occupied destinations. Only a confirmed preview moves items. |
+| Monitoring | Session-only polling, two stable intervals, writer exclusion and notification. |
+| Accessibility | Tab stops, keyboard actions, Contrast palette, native summary dialog, UI Automation notifications and optional Hindi navigation and workspace labels. |
 
 ## Deliberate limits and remaining risks
 
@@ -37,21 +53,11 @@
 - Recovery is identity-based, not a backup. Hard power loss, disk failure, externally edited journals, or changing directory junctions can still require manual recovery. Filesystem path checks are not a security boundary against a concurrent malicious local process.
 - Archived sessions are listed newest first; restore newer sessions first if the same files were organized repeatedly. The interface displays up to 100 recovery sessions and 30 recent activity records per folder.
 - Cancellation can leave an empty journal/folder if it arrives just before a rename. This is harmless; completed moves retain their recovery paths.
-- The packaged app allows one instance per Windows session. Separate source processes or other Windows sessions are not coordinated by a per-folder lock; adding folder-level locking is advisable for shared-drive use.
-- Live Gemini requests, clean-machine installation, screen-reader behavior, and very large network folders were not verified in this environment.
+- Moves and restores require exclusive access to a temporary lock file. Shared-drive semantics and simultaneous changes by other applications still require care.
+- Live Gemini requests, actual MSI installation and upgrades, other Windows versions, ARM64, assistive-technology speech output and very large network folders were not verified here. The MSI targets x64 only.
 
 ## Verification for this release
 
-Automated regression tests cover file collisions, timestamp preservation, file changes since preview, interrupted journals, retryable undo, archived recovery, exclusion/no-op behavior, cancellation, deterministic plans, session bounds, duplicate false positives, month/type grouping, and path validation.
+Run `build.ps1` to run the regression tests and the packaged workflow checks. The workflow uses disposable files, including nested folders and Unicode names. It exercises compact and wide windows, themes, filtering, confirmation, editing, results, CSV export, a 601-row preview and real Windows moves and undo in all three tasks. It initializes the optional Gemini client offline. No API key or live request is required.
 
-The packaged smoke check exercises startup, all screens, light/dark appearance, analysis, duplicate filtering, inclusion toggles, destination edits, CSV export, actual file moves and undo, Unicode paths, file-type mode, and a 601-row paginated preview using disposable files. Native-window inspection was used to examine the workspace and Preferences and correct display-scaling and contrast issues.
-
-## Folder grouping added in 2.1
-
-Separate file-only, folder-only, and combined tasks now preserve original folder hierarchies beneath readable categories. A directory metadata manifest checks nested changes before move and undo. Existing category anchors are not moved; self-nesting and destination/source dependencies are rejected. Previously existing empty category directories survive undo. The regression suite includes 19 folder-specific checks, and packaged integration tests execute and reverse both folder-only and combined plans on temporary nested fixtures.
-
-## December 2026 usability review
-
-Reviewed the maintained launcher, UI, analysis, folder classifier, move/recovery code, build scripts, and the older launch paths. Version 2.4 fixes stale strategy previews, inaccessible post-run details, off-screen detail windows, obsolete agent-1 UI launch, invalid saved option values, hidden Analyze controls in focused mode, and inconsistent secondary-button colors. Removed unused inspector widgets. Compact and wide layouts are exercised in the packaged integration check.
-
-Current limits: Windows no-overwrite semantics are required. Folder classification remains heuristic; unclear folders need human review. Filesystem changes after preview are rechecked before moving. Optional Gemini is not exercised against the live service during offline release verification. Installer signing and testing on other Windows machines remain separate release tasks.
+A recovery record is written before a rename. A failed rename can leave a harmless intent in that session. Recovery checks whether the original is already present. If the newest session contains only failed attempts, the preceding session is available in Recovery. Keep backups of important files.

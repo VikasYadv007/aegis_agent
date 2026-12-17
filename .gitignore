@@ -7,12 +7,31 @@ __pycache__/
 aegis_config.json
 aegis_history.json
 aegis_undo_log.json
+agent_undo_log.json
+.aegis-*
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.secrets.json
+
+# Distribute Windows builds through GitHub Releases
+/Aegis-Windows-*.zip
+/Aegis-Setup-*.msi
+/Aegis.exe
+/SHA256SUMS.txt
+*.zip.sha256
 
 # OS generated files
 .DS_Store
 Thumbs.db
 testapp.py
 .venv/
+.pytest_cache/
+.ruff_cache/
 build/
 dist/
 *.log

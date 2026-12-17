@@ -1,12 +1,36 @@
-# Aegis 2.4 — Windows File Organizer
+# Aegis 2.6 — Windows File Organizer
 
-Open `dist\v2.4\Aegis\Aegis.exe`, or run **Install-Shortcuts.cmd** in this new distribution to update Desktop / Start-menu shortcuts. The portable distribution is `dist\v2.4\Aegis-Windows-x64.zip`. Extract it before launching. Python is not needed on the destination computer. Keep `Aegis.exe` and `_internal` together.
+Aegis previews how loose files and intact folders will be organized. Review the proposed moves, edit destinations and undo a session if needed.
 
-To create shortcuts on another computer, run `Install-Shortcuts.cmd` inside the extracted Aegis folder. No administrator installation is needed. Move the folder to its permanent location before making shortcuts. This is a Windows 10/11 x64 build, verified on the current Windows 11 computer. The executable is unsigned because no signing certificate was supplied.
+## Download for Windows x64
+
+| Download | How to use it |
+| --- | --- |
+| [Windows installer](https://github.com/VikasYadv007/aegis_agent/releases/download/v2.6.0/Aegis-Setup-x64.msi) | Run the MSI to install Aegis for your account and add shortcuts. |
+| [Portable ZIP](https://github.com/VikasYadv007/aegis_agent/releases/download/v2.6.0/Aegis-Windows-x64.zip) | Extract the entire archive and open `Aegis\Aegis.exe`. Keep `_internal` alongside it. Run `Install-Shortcuts.cmd` in the extracted folder if you want shortcuts. |
+| [SHA-256 checksums](https://github.com/VikasYadv007/aegis_agent/releases/download/v2.6.0/SHA256SUMS.txt) | Compare the download with the corresponding hash using PowerShell's `Get-FileHash`. |
+
+Both downloads include Python. The EXE and MSI are unsigned. The [release page](https://github.com/VikasYadv007/aegis_agent/releases/tag/v2.6.0) lists verification details and limitations. GitHub's source archives are for development.
+
+## New in 2.6
+
+**Installer**. Run Aegis-Setup-x64.msi for a per-user installation, Desktop and Start menu shortcuts, and Windows Installed apps registration. Close Aegis before upgrading. A newer MSI upgrades a previous MSI installation. Portable copies stay separate. Uninstall keeps settings, saved plans and recovery journals.
+
+**Rules**. Analyze a folder, open Rules and enter a preset name. For statements, try extension pdf, pattern *statement* and destination Bank Statements. All conditions on one row must match. Modified dates are inclusive in YYYY-MM-DD format. Size uses KiB. Choose Add rule, select a row to inspect matches, and use Up or Down to set priority. Use Update after editing an existing rule. Save & use activates the preset for the next analysis. Reanalyze and filter by Rule matches. Exact duplicates retain their review destination. A disagreement proposes the first destination and leaves the file unchecked. Disable rules restores standard planning for the next analysis.
+
+**Save plan and Resume plan**. Keep one preview per folder under %LOCALAPPDATA%\Aegis\plans. Resume rechecks the folder identity, inventory, rules, exclusions and destinations locally. If the inventory has changed or a destination is occupied, make a fresh preview. Resume never repeats a Gemini call. Review selections before moving. A new analysis uses current preferences.
+
+**Preview content**. Open details on one supported file. Choose Preview content for a 16 KiB UTF-8 text sample, image thumbnail or first PDF page. Images and PDFs have a 16 MiB input limit. The separate renderer uses a 384 MiB Windows job limit and 12-second timeout. It never launches the file. It runs under your account. Treat untrusted files with care.
+
+**Recovery**. Enable SHA-256 verification in Preferences before organizing to hash moved files, including nested files. Undo checks those hashes even after a restart. Partial restores record progress for retries. Concurrent moves and restores use an exclusive temporary lock in the working folder.
+
+**Watch folder**. Check top-level files about every four seconds. After two stable intervals and a writer check, Aegis offers a new analysis. Monitoring skips partial downloads, reparse points and offline placeholders. Choose Files only or Files & folders to include loose downloads. Changing folders or closing Aegis stops monitoring. Nothing moves automatically.
+
+**Accessibility**. Preferences includes a Contrast palette and Hindi workspace labels after restart. Detailed descriptions and some prompts remain English. Use Tab to navigate, Enter or Space to activate a button and Ctrl+I on a row for a native summary. Focus and selection changes send Windows accessibility notifications when supported.
 
 ## Choose the task
 
-The **TASK** selector has three separate workflows:
+Choose one of three workflows in the workspace.
 
 | Task | What moves | Destination structure |
 | --- | --- | --- |
@@ -14,7 +38,7 @@ The **TASK** selector has three separate workflows:
 | Folders only | Eligible immediate subfolders, intact | Clear topic parent → original folder name → unchanged contents |
 | Files & folders | Eligible subfolders plus related loose files | Shared topic parents for both kinds of item |
 
-For example, in Downloads:
+A combined run in Downloads could produce this layout.
 
 ```text
 Resumes/
@@ -31,30 +55,43 @@ Software/
 
 Folder modes use offline topic rules: Resumes, Company Applications, Software, Projects, Learning Materials, Financial Documents, Photos and Images, Videos, and Audio. Loose files without a topic match use readable type categories. Existing recognized category folders remain in place on future runs. Custom parent names used in folder tasks are remembered in `.aegis-categories.json`, so they are not nested again. Keep that hidden file with the working folder.
 
-Names are checked for whole keywords, including accented résumé/CV and dated folder names. When the folder name is inconclusive, up to 200 nested entry names provide classification evidence. No document contents are read or uploaded. Mixed/unclear folders are **excluded by default** under a proposed `Review - Unclassified` parent. Select one, enter your own meaningful parent in the inspector, and click **Apply to selection** to include it. You can always override a suggested category before execution.
+Names are checked for whole keywords, including accented résumé/CV and dated folder names. When the folder name is inconclusive, up to 200 nested entry names provide classification evidence. Topic classification uses names only. Duplicate detection reads candidate files locally. Mixed/unclear folders are **excluded by default** under a proposed `Review - Unclassified` parent. Double-click a row, enter a parent folder name in Item details and click **Apply destination** to include it. You can always override a suggested category before execution.
 
 Original subfolder names are retained, so months, years, and company names remain visible. Aegis does not flatten contents or merge same-named folders. Conflicts are left untouched. It only selects the immediate children of your working folder; to group folders elsewhere, choose their parent directory separately.
 
-## What's new
+## Preview and recovery safeguards
 
-- Rebuilt workspace with a navy sidebar, clear hierarchy, light/dark/system appearance, branded icon, and Windows DPI-aware initial sizing.
-- Folder choice, analysis, review, and execution in one workspace; recent-folder shortcuts.
-- Search, sortable columns, attention/duplicate/excluded filters, multi-selection, include/exclude toggles, and bulk destination edits.
-- 250-row pages keep large previews manageable; progress updates are coalesced so file processing cannot flood the UI event queue.
-- Smart sessions, file-type folders, last-modified-month folders, and optional Gemini-assisted naming.
-- Conflict detection during preview, explicit reasons in the inspector, persistent run results, and UTF-8 CSV reports.
-- Cancellation during analysis, hashing, moves, and recovery; completed partial moves remain recoverable.
-- Recovery for current and archived sessions, plus activity records that distinguish organizing from restoring.
+- The selected address, task, grouping and status stay visible when settings are hidden. A repeated scan can confirm that previously moved items are still present when there is nothing left to organize.
+- The preview and confirmation count included items on other pages or hidden by filters. Selecting the same task or folder again keeps your edits.
+- Item details shows the proposed path as you type. Conflicts, changed sources and interrupted runs have clearer results.
+- Combined mode checks the final topic destination before including files. Custom categories keep distinct Unicode names.
+- Recovery validates the journal before restoring items. CSV export protects planned items and writes the new report completely before replacing an existing report.
 
 ## Everyday workflow
 
 1. Choose a working folder and select Files only, Folders only, or Files & folders.
 2. For Files only, choose an organizing mode. Folder tasks use topic categories. Click **Analyze folder**. Nothing moves during analysis.
 3. Search or filter the preview. Select files to inspect their reasons and edit destinations. Ctrl-click / Shift-click selects several rows. Use the **Use** column or Space to include/exclude selected files. Include/exclude page affects only the displayed page.
-4. **Organize N items** confirms and applies the included preview. Existing destination files are never overwritten. The result stays visible and can be exported.
+4. **Organize N items** applies all included items after confirmation, including those outside the current filter and page. Existing destination files are never overwritten. The result stays visible and can be exported.
 5. Use **Undo latest** or **Recovery** to restore a session. Restore newer sessions first when they involve the same files. Resolve conflicts and retry the retained session if necessary.
 
-Keyboard shortcuts: **Ctrl+O** choose folder; **Ctrl+F** search; **Ctrl+Enter** organize reviewed files; **Escape** request cancellation. Cancellation stops after the current file or bounded network request; it does not reverse completed moves automatically.
+Small windows automatically hide the right settings panel. Use **Show settings** to change the task. **Preferences** offers Ocean, Emerald, Violet and Amber palettes with Light, Dark or System appearance. Double-click or press Enter for item details. The preview shows 250 rows per page. Highlighting selects rows for editing. The inclusion column controls what moves. CSV export includes the complete plan.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+S / Ctrl+R | Save or resume the selected folder's preview |
+| Ctrl+L / Alt+1 | Rules or Workspace |
+| Ctrl+I | Read selected item details |
+| Ctrl+O | Choose folder |
+| F5 | Analyze or refresh |
+| Ctrl+F | Search |
+| Ctrl+Shift+F | Show or hide settings |
+| Ctrl+A in preview | Select the displayed page |
+| Space in preview | Toggle inclusion |
+| Ctrl+Enter | Review the move confirmation |
+| Escape | Request cancellation of active work |
+
+Cancellation stops at the next safe point. Completed moves remain available for recovery.
 
 ## Modes and privacy
 
@@ -62,7 +99,7 @@ Keyboard shortcuts: **Ctrl+O** choose folder; **Ctrl+F** search; **Ctrl+Enter** 
 
 **File type** groups into Documents, Images, Spreadsheets, Presentations, Video, Audio, Archives, Installers, Code, or Other files. **By month** uses modification time, not creation time.
 
-**Gemini assisted** requires an API key entered in Preferences for the current session. Only filenames and website origins are sent, after confirmation; document/image contents are not uploaded. Each naming request has a 20-second timeout and one attempt, with offline fallback on failure. Model availability and API charges depend on your Google account. `AEGIS_GEMINI_MODEL` overrides the default model. Live Gemini network requests were not exercised in verification.
+**Gemini assisted** requires an API key entered in Preferences for the current session. After confirmation, Gemini receives filenames and website hostnames for naming. Document and image contents stay local. Each naming request has a 20-second timeout and one attempt, with offline fallback on failure. Model availability and API charges depend on your Google account. `AEGIS_GEMINI_MODEL` overrides the default model. Live Gemini network requests were not exercised in verification.
 
 Duplicate detection uses file size to narrow candidates, followed by streamed SHA-256 hashing. Duplicates are moved to a review folder, never deleted. Disable this check in Preferences for faster scans of very large files. Exclusions are saved for the next analysis. Partial downloads, symlinks, app state files, and the running executable are excluded automatically.
 
@@ -76,36 +113,20 @@ Folders containing symlinks, junctions, cloud reparse points, unsupported entrie
 
 Windows same-volume rename preserves existing file metadata without copy/delete overhead. Before every rename, a recovery intent is flushed to `.aegis-undo.jsonl` inside the selected folder. New sessions archive the preceding journal under `.aegis-history`. Keep these files with the organized directory. Recovery refuses occupied original locations and files whose size, modification time, or identity changed. These checks do not detect deliberate modifications that preserve those values and are not a substitute for backups.
 
-Settings, recent folders, activity, and rotating logs are stored in `%LOCALAPPDATA%\Aegis`. Project-local legacy API keys are not migrated or bundled. Old Agent 1 undo logs must be handled by the original script; 1.4 recovery journals are compatible with the new Recovery screen. `agent-1.py` remains unchanged. `agent-2.py` now forwards to the current application.
+Settings, recent folders, activity, and rotating logs are stored in `%LOCALAPPDATA%\Aegis`. Project-local legacy API keys are not migrated or bundled. Both `agent-1.py` and `agent-2.py` launch the maintained application. Legacy Agent 1 undo logs require the original legacy tool.
 
 ## Source and rebuild
 
-- `aegis_app.py`: UI, workflow states, background-task coordination.
-- `aegis_analysis.py`: read-only scanning, hashing, grouping, optional AI naming.
-- `aegis_folders.py`: intact-folder records, topic categories, conservative folder/mixed planning.
-- `aegis_core.py`: atomic persistence, no-overwrite moves, recovery journals.
-- `main.py`: logging and single-instance Windows launcher.
-- `tests/`: planning and recovery regression checks.
-- `aegis_smoke.py`: executable integration checks on temporary sample files.
-
-With Windows x64 and Python 3.14:
+Use 64-bit Python 3.14 on Windows. Run the following from the project directory.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-The build installs pinned dependencies, runs the safety/planning tests, packages the executable, verifies its UI workflow on temporary files, and creates the portable ZIP. No user documents are moved during verification. Optional development formatter: Black 26.10.1. Run source with `.\.venv\Scripts\python.exe main.py`.
+The build installs pinned dependencies, runs the tests, packages the executable and exercises the Windows app with disposable files. It verifies every portable ZIP entry against the tested build and writes a SHA-256 checksum next to the archive under `dist\v2.6`. Keep personal files out of this generated directory. Run the source app with `.\.venv\Scripts\python.exe main.py`.
 
-Read `LOGIC_REVIEW.md` for the logic review, limitations, and proposed next improvements.
+The launcher is `main.py`. The interface and worker coordination live in `aegis_app.py`. File and folder planning use `aegis_analysis.py` and `aegis_folders.py`. Move and recovery logic lives in `aegis_core.py`, with CSV handling in `aegis_report.py`. Checks live in `tests/`, `aegis_smoke.py` and `package_release.py`.
 
-## Workspace and usability (2.4)
+See `LOGIC_REVIEW.md` for the review, limitations and possible future improvements.
 
-The folder name, copyable address, and analysis status stay visible. The preview shows destination categories without repeating each item's name; double-click or press Enter to see full source/destination paths and the classification reason. Result details stay accessible after moving files.
-
-Small windows automatically hide the right settings panel to prioritize the preview. Show settings / Hide settings overrides this for the current session. Analyze / Refresh preview remains available in the preview toolbar. Included counts refer to the items that will move; highlighted rows are the selection used for editing. Clear resets search and filtering. Include page / Exclude page affect the current page only.
-
-Preferences offers Ocean, Emerald, Violet, and Amber palettes with Light, Dark, or System appearance, including the navigation pane. Changing a grouping strategy asks before replacing an existing preview; a stale plan cannot be executed under a newly selected strategy. Invalid destination names appear inline without closing the editor. Multi-selection starts with a blank destination when selected items have different destinations.
-
-Keyboard: Ctrl+O chooses a folder, Ctrl+F focuses search, F5 analyzes, Ctrl+Shift+F toggles settings, Ctrl+A selects the current table page, Space toggles inclusion, Enter opens details, and Ctrl+Enter starts organization confirmation.
-
-Both agent-1.py and agent-2.py launch the same maintained application. testapp.py is an old, unbundled experiment, not the supported application. To build, run build.ps1; it tests the code and the packaged executable before creating the ZIP. Test fixtures are disposable; your own folders are not organized during verification.
+The build uses a checksum-pinned WiX 3.14.1 download to create a per-user MSI, extracts its payload and checks each file against the distribution. SHA256SUMS.txt covers the installer, ZIP and application. To sign both binaries, pass -SigningThumbprint and -TimestampServer to build.ps1 with a valid current-user code-signing certificate and HTTPS timestamp service. No keys are stored in the project.

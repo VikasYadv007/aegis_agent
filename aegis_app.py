@@ -1,6 +1,5 @@
 """Aegis 2: a preview-first Windows file organization workspace."""
 
-import csv
 import logging
 import os
 from pathlib import Path
@@ -12,19 +11,29 @@ from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 from aegis_analysis import analyze, AnalysisCancelled
 from aegis_folders import TASKS
+from aegis_report import write_report
 from aegis_core import (
     data_dir,
     load_json,
+    has_organized_items,
     save_json,
     validate_folder,
     execute_plan,
     undo,
     recovery_sessions,
+    recovery_progress,
     JOURNAL,
     is_link,
+    checked_root,
+    destination_error,
 )
 
-APP_VERSION = "2.4.0"
+from aegis_plans import apply_rules, plan_options, root_id, plan_path
+from aegis_access import keyboard, announce, HINDI, Menu
+from aegis_workspace import OFF, WorkspaceTools
+from aegis_preview import SUPPORTED
+
+APP_VERSION = "2.6.0"
 BG = ("#F3F5F9", "#111827")
 CARD = ("#FFFFFF", "#1B2536")
 TEXT = ("#182538", "#ECF1F9")
@@ -34,6 +43,13 @@ BLUE, HOVER = "#3265E8", "#2452C8"
 SOFT = ("#EAF0FF", "#263B60")
 
 PALETTES = {
+    "Contrast": (
+        "#003DB3",
+        "#002780",
+        ("#D6E6FF", "#142850"),
+        ("#FCFCFC", "#030303"),
+        ("#FEFEFE", "#000000"),
+    ),
     "Ocean": (
         "#2456D6",
         "#1945B8",
@@ -94,7 +110,7 @@ class ChoiceBar(ctk.CTkFrame):
                 command=lambda value=value: self.choose(value),
             )
             button.grid(row=0, column=index, padx=(0, 5), pady=2)
-            button.bind("<Return>", lambda e, value=value: self.choose(value))
+            keyboard(button, button.invoke)
             self.buttons[value] = button
         self.refresh()
 
@@ -194,7 +210,10 @@ def human_size(value):
         value /= 1024
 
 
-class AegisAgentApp(ctk.CTk):
+class AegisAgentApp(WorkspaceTools, ctk.CTk):
+    def tr(self, text):
+        return HINDI.get(text, text) if self.hindi else text
+
     PAGE_SIZE = 250
 
     def __init__(self):
@@ -202,6 +221,10 @@ class AegisAgentApp(ctk.CTk):
         self.history_path = data_dir() / "aegis_history.json"
         self.settings = load_json(self.settings_path, {})
         self.settings.pop("api_key", None)
+        self.hindi = self.settings.get("language") == "Hindi"
+        self.monitor = self.watch_timer = None
+        self.plan_settings = {}
+        self.plan_root = None
         for key, allowed, fallback in (
             ("theme", ("Light", "Dark", "System"), "Light"),
             ("accent", PALETTES, "Ocean"),
@@ -223,6 +246,8 @@ class AegisAgentApp(ctk.CTk):
             self.settings["recent_folders"] = []
         if not isinstance(self.settings.get("exclusions", ""), str):
             self.settings["exclusions"] = ".ini, .tmp, .sys, .lnk"
+        if not isinstance(self.settings.get("duplicates", True), bool):
+            self.settings["duplicates"] = True
         set_palette(self.settings.get("accent", "Ocean"))
         self.focused_preview = False
         self.layout_override = False
@@ -252,9 +277,15 @@ class AegisAgentApp(ctk.CTk):
             ]
         }
         saved = self.settings.get("last_dir", "")
-        self.target_dir = Path(saved) if saved and Path(saved).is_dir() else None
+        try:
+            self.target_dir = checked_root(saved) if saved else None
+        except (OSError, ValueError):
+            self.target_dir = None
+        self.already_organized = False
         self.organization_plan, self.warnings = [], []
         self.busy, self.phase = False, "empty"
+        self.operation = None
+        self.result_stopped = False
         self.cancel_event = threading.Event()
         self.events = queue.Queue()
         self.progress_lock = threading.Lock()
@@ -274,6 +305,7 @@ class AegisAgentApp(ctk.CTk):
         self.create_workspace()
         self.create_history()
         self.create_settings()
+        self.create_rules()
         self.create_statusbar()
         self.setup_table_style()
         self.last_theme = ctk.get_appearance_mode()
@@ -281,10 +313,14 @@ class AegisAgentApp(ctk.CTk):
         self.update_folder_label()
         self.render_plan()
         self.task_changed(self.task.get(), persist=False)
+        self.bind("<Control-s>", lambda e: self.save_workspace())
+        self.bind("<Control-r>", lambda e: self.resume_workspace())
+        self.bind("<Control-l>", lambda e: self.switch_view("Rules"))
+        self.bind("<Alt-1>", lambda e: self.switch_view("Workspace"))
         self.bind("<Control-o>", lambda e: self.change_target_folder())
         self.bind("<Control-f>", self.focus_search)
         self.bind("<Control-Shift-F>", lambda e: self.toggle_focus())
-        self.bind("<Control-Return>", lambda e: self.run_execution())
+        self.bind("<Control-Return>", self.confirm_shortcut)
         self.bind("<F5>", lambda e: self.run_analysis())
         self.bind("<Escape>", lambda e: self.cancel_operation() if self.busy else None)
         self.after(50, self.drain_events)
@@ -306,7 +342,7 @@ class AegisAgentApp(ctk.CTk):
                 self.winfo_width() / self._get_window_scaling() < 1200
             )
         self.focus_button.configure(
-            text="Show settings" if self.focused_preview else "Hide settings"
+            text=self.tr("Show settings" if self.focused_preview else "Hide settings")
         )
         if self.focused_preview:
             self.mode_row.grid_remove()
@@ -324,19 +360,23 @@ class AegisAgentApp(ctk.CTk):
         self.layout_override = True
         self.focused_preview = not self.focused_preview
         self.focus_button.configure(
-            text="Show settings" if self.focused_preview else "Hide settings"
+            text=self.tr("Show settings" if self.focused_preview else "Hide settings")
         )
         self.adapt_layout()
 
     def label(self, parent, text, font="body", color=None, **kwargs):
         return ctk.CTkLabel(
-            parent, text=text, font=self.fonts[font], text_color=color or TEXT, **kwargs
+            parent,
+            text=self.tr(text),
+            font=self.fonts[font],
+            text_color=color or TEXT,
+            **kwargs,
         )
 
     def button(self, parent, text, command, primary=False, **kwargs):
         button = ctk.CTkButton(
             parent,
-            text=text,
+            text=self.tr(text),
             command=command,
             height=38,
             corner_radius=10,
@@ -366,7 +406,7 @@ class AegisAgentApp(ctk.CTk):
         }
         if text in tips:
             HoverTip(button, tips[text])
-        button.bind("<Return>", lambda e: button.invoke())
+        keyboard(button, button.invoke)
         button.bind("<FocusIn>", lambda e: button.configure(border_width=2))
         button.bind("<FocusOut>", lambda e: button.configure(border_width=1))
         return button
@@ -393,7 +433,7 @@ class AegisAgentApp(ctk.CTk):
         rail.grid(row=0, column=0, rowspan=2, sticky="nsew")
         rail.grid_propagate(False)
         rail.grid_columnconfigure(0, weight=1)
-        rail.grid_rowconfigure(5, weight=1)
+        rail.grid_rowconfigure(6, weight=1)
         logo = ctk.CTkFrame(rail, fg_color="transparent")
         logo.grid(row=0, column=0, padx=20, pady=(30, 35), sticky="w")
         self.label(
@@ -414,14 +454,15 @@ class AegisAgentApp(ctk.CTk):
         for row, (name, caption) in enumerate(
             [
                 ("Workspace", "01   Workspace"),
-                ("History", "02   Recovery"),
-                ("Settings", "03   Preferences"),
+                ("Rules", "02   Rules"),
+                ("History", "03   Recovery"),
+                ("Settings", "04   Preferences"),
             ],
             2,
         ):
             button = ctk.CTkButton(
                 rail,
-                text=caption,
+                text=self.tr(caption),
                 anchor="w",
                 height=44,
                 corner_radius=8,
@@ -433,20 +474,22 @@ class AegisAgentApp(ctk.CTk):
             )
             button.grid(row=row, column=0, padx=12, pady=4, sticky="ew")
             self.nav[name] = button
-        foot = ctk.CTkFrame(rail, fg_color=SOFT, corner_radius=10)
-        foot.grid(row=6, column=0, padx=13, pady=18, sticky="ew")
-        self.label(foot, "In your control", "bold", TEXT).pack(
-            anchor="w", padx=12, pady=(13, 5)
+            keyboard(button, button.invoke)
+        foot = ctk.CTkFrame(rail, fg_color="transparent")
+        foot.grid(row=7, column=0, padx=12, pady=12, sticky="ew")
+        self.save_button = self.button(
+            foot, "Save plan", self.save_workspace, width=128
         )
-        self.label(
-            foot,
-            "Preview every move.\nKeep an undo trail.",
-            "small",
-            MUTED,
-            justify="left",
-        ).pack(anchor="w", padx=12, pady=(0, 13))
+        self.resume_button = self.button(
+            foot, "Resume plan", self.resume_workspace, width=128
+        )
+        self.watch_button = self.button(
+            foot, "Watch folder", self.toggle_watch, width=128
+        )
+        for action in (self.save_button, self.resume_button, self.watch_button):
+            action.pack(fill="x", pady=3)
         self.label(rail, f"AEGIS  /  {APP_VERSION}", "small", MUTED).grid(
-            row=7, column=0, padx=22, pady=(0, 20), sticky="w"
+            row=8, column=0, padx=22, pady=(0, 20), sticky="w"
         )
 
     def create_workspace(self):
@@ -473,8 +516,10 @@ class AegisAgentApp(ctk.CTk):
             folder, "Choose folder", self.change_target_folder, width=115
         )
         self.folder_button.grid(row=0, column=1, rowspan=2, padx=8)
-        self.recent_menu = ctk.CTkOptionMenu(
+        self.recent_menu = Menu(
             folder,
+            translate=self.tr,
+            caption=self.tr("Recent folders"),
             values=["Recent folders"],
             width=130,
             fg_color=SOFT,
@@ -496,8 +541,10 @@ class AegisAgentApp(ctk.CTk):
         self.label(mode, "What to organize", "small", MUTED).grid(
             row=1, column=0, sticky="w", padx=14
         )
-        self.task = ctk.CTkOptionMenu(
+        self.task = Menu(
             mode,
+            translate=self.tr,
+            caption=self.tr("What to organize"),
             values=list(TASKS),
             command=self.task_changed,
             width=190,
@@ -510,8 +557,10 @@ class AegisAgentApp(ctk.CTk):
         self.label(mode, "Organize by", "small", MUTED).grid(
             row=3, column=0, sticky="w", padx=14
         )
-        self.strategy = ctk.CTkOptionMenu(
+        self.strategy = Menu(
             mode,
+            translate=self.tr,
+            caption=self.tr("Organize by"),
             values=["Smart sessions", "File type", "By month", "Gemini assisted"],
             command=self.strategy_changed,
             width=190,
@@ -525,13 +574,6 @@ class AegisAgentApp(ctk.CTk):
             mode, "", "small", MUTED, wraplength=185, justify="left"
         )
         self.mode_hint.grid(row=5, column=0, padx=14, pady=(0, 14), sticky="w")
-        self.label(
-            mode,
-            "Folders keep their contents.\nReview every move before\napplying the plan.",
-            "small",
-            MUTED,
-            justify="left",
-        ).grid(row=6, column=0, padx=14, pady=14, sticky="w")
         self.control_widgets.extend([self.task, self.strategy])
         panel = self.card(view)
         panel.grid(row=1, column=0, sticky="nsew")
@@ -560,9 +602,11 @@ class AegisAgentApp(ctk.CTk):
             anchor="w",
         )
         self.preview_summary.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
-        self.filter = ctk.CTkOptionMenu(
+        self.filter = Menu(
             filters,
-            values=["All items", "Attention", "Duplicates", "Excluded"],
+            translate=self.tr,
+            caption=self.tr("Review"),
+            values=["All items", "Attention", "Duplicates", "Excluded", "Rule matches"],
             command=lambda v: self.reset_page(),
             width=110,
             fg_color=SOFT,
@@ -612,7 +656,7 @@ class AegisAgentApp(ctk.CTk):
             ("status", "Review", 104),
         ]:
             self.tree.heading(
-                key, text=title, command=lambda key=key: self.sort_by(key)
+                key, text=self.tr(title), command=lambda key=key: self.sort_by(key)
             )
             self.tree.column(
                 key,
@@ -634,23 +678,25 @@ class AegisAgentApp(ctk.CTk):
         self.tree.bind("<space>", lambda e: self.toggle_selected())
         self.tree.bind("<Double-1>", self.open_editor)
         self.tree.bind("<Return>", self.open_editor)
+        self.tree.bind("<Control-Return>", self.confirm_shortcut)
         self.tree.bind("<Control-a>", self.select_page)
+        self.tree.bind("<Control-i>", self.read_selection)
         self.tree.bind("<Button-3>", self.context_menu)
         self.empty = ctk.CTkFrame(table_frame, fg_color=CARD, corner_radius=0)
         self.empty_title = self.label(self.empty, "A fresh start for your files.", "h2")
-        self.empty_title.pack(pady=(22, 8))
+        self.empty_title.pack(pady=(8, 2))
         self.empty_text = self.label(self.empty, "", color=MUTED, justify="center")
-        self.empty_text.pack(padx=15, pady=(0, 15))
+        self.empty_text.pack(padx=15, pady=(0, 8))
         self.empty_action = self.button(
             self.empty, "Choose a folder", self.change_target_folder, primary=True
         )
-        self.empty_action.pack(pady=(0, 20))
+        self.empty_action.pack(pady=(0, 6))
         # Details are presented in a dedicated dialog, never a narrow scrolling pane.
         self.destination_var = tk.StringVar()
         self.export_button = self.button(
             mode, "Export preview CSV", self.export_plan, width=190
         )
-        self.export_button.grid(row=7, column=0, padx=14, pady=8, sticky="ew")
+        self.export_button.grid(row=6, column=0, padx=14, pady=8, sticky="ew")
         bottom = ctk.CTkFrame(panel, fg_color="transparent")
         bottom.grid(row=4, column=0, sticky="ew", padx=12, pady=8)
         self.bulk_buttons = []
@@ -752,13 +798,38 @@ class AegisAgentApp(ctk.CTk):
             "small",
             MUTED,
         ).pack(anchor="w", padx=22, pady=(0, 18))
+        lang = ctk.CTkFrame(appearance, fg_color="transparent")
+        lang.pack(fill="x", padx=22, pady=(0, 16))
+        self.label(lang, "Workspace labels (restart to apply)", "bold").pack(
+            side="left"
+        )
+        self.language = ChoiceBar(
+            lang,
+            ["English", "Hindi"],
+            command=self.set_language,
+            font=self.fonts["body"],
+        )
+        self.language.set("Hindi" if self.hindi else "English")
+        self.language.pack(side="right")
         rules = self.card(view)
         rules.pack(fill="x", pady=(0, 14))
         self.label(rules, "Analysis rules", "h2").pack(
             anchor="w", padx=22, pady=(18, 5)
         )
         self.duplicate_var = tk.BooleanVar(value=self.settings.get("duplicates", True))
-        ctk.CTkSwitch(
+        self.verify_var = tk.BooleanVar(value=self.settings.get("verify") is True)
+        hash_switch = ctk.CTkSwitch(
+            rules,
+            text="Verify contents on undo with SHA-256 (reads all files, slower)",
+            variable=self.verify_var,
+            progress_color=BLUE,
+            command=self.save_preferences,
+            font=self.fonts["body"],
+            text_color=TEXT,
+        )
+        hash_switch.pack(anchor="w", padx=22, pady=(12, 0))
+        keyboard(hash_switch, hash_switch.toggle)
+        duplicates_switch = ctk.CTkSwitch(
             rules,
             text="Find exact duplicates and put them in a review folder",
             variable=self.duplicate_var,
@@ -766,7 +837,9 @@ class AegisAgentApp(ctk.CTk):
             command=self.save_preferences,
             font=self.fonts["body"],
             text_color=TEXT,
-        ).pack(anchor="w", padx=22, pady=14)
+        )
+        duplicates_switch.pack(anchor="w", padx=22, pady=14)
+        keyboard(duplicates_switch, duplicates_switch.toggle)
         self.label(
             rules, "Ignore filenames or extensions, separated by commas", color=MUTED
         ).pack(anchor="w", padx=22, pady=(5, 7))
@@ -895,6 +968,8 @@ class AegisAgentApp(ctk.CTk):
                 text_color="#FFFFFF" if key == name else TEXT,
             )
         self.views[name].grid(row=0, column=0, sticky="nsew")
+        if name == "Rules":
+            self.show_rule()
         if name == "History":
             self.refresh_history()
 
@@ -919,8 +994,21 @@ class AegisAgentApp(ctk.CTk):
         self.search.focus_set()
         return "break"
 
+    def confirm_shortcut(self, event):
+        if self.current_view == "Workspace" and not self.edit_dialog:
+            self.run_execution()
+        return "break"
+
     def persist(self):
-        save_json(self.settings_path, self.settings)
+        try:
+            save_json(self.settings_path, self.settings)
+        except OSError as exc:
+            logging.exception("Could not save preferences")
+            messagebox.showwarning(
+                "Preferences not saved", f"Changes apply only to this session.\n\n{exc}"
+            )
+            return False
+        return True
 
     def change_theme(self, value):
         ctk.set_appearance_mode(value)
@@ -968,12 +1056,18 @@ class AegisAgentApp(ctk.CTk):
         self.setup_table_style()
         self.notify(f"{value} theme applied · Your preview is preserved")
 
+    def set_language(self, value):
+        self.settings["language"] = value
+        if self.persist():
+            self.notify("Workspace labels will change after restarting Aegis")
+
     def save_preferences(self):
+        self.settings["verify"] = self.verify_var.get()
         self.settings["duplicates"] = self.duplicate_var.get()
         if hasattr(self, "exclusions"):
             self.settings["exclusions"] = self.exclusions.get().strip()
-        self.persist()
-        self.notify("Preferences saved · They apply to your next analysis")
+        if self.persist():
+            self.notify("Preferences saved · They apply to your next analysis")
 
     def strategy_changed(self, value, persist=True):
         hints = {
@@ -982,8 +1076,9 @@ class AegisAgentApp(ctk.CTk):
             "By month": "Use each file’s last modified month",
             "Gemini assisted": "Optional AI · API key in Preferences",
         }
-        self.mode_hint.configure(text=hints.get(value, ""))
         previous = self.settings.get("strategy", "Smart sessions")
+        if persist and value == previous:
+            return
         if (
             persist
             and value != previous
@@ -996,6 +1091,7 @@ class AegisAgentApp(ctk.CTk):
             ):
                 self.strategy.set(previous)
                 return
+        self.mode_hint.configure(text=hints.get(value, ""))
         self.settings["strategy"] = value
         if persist:
             self.organization_plan, self.warnings = [], []
@@ -1006,6 +1102,8 @@ class AegisAgentApp(ctk.CTk):
 
     def task_changed(self, value, persist=True):
         previous = self.settings.get("task", "Files only")
+        if persist and value == previous:
+            return
         if persist and self.organization_plan and self.phase == "preview":
             if not messagebox.askyesno(
                 "Change organization task?",
@@ -1015,10 +1113,10 @@ class AegisAgentApp(ctk.CTk):
                 return
         self.settings["task"] = value
         if persist:
-            self.persist()
             self.organization_plan, self.warnings = [], []
             self.phase = "empty"
             self.clear_filters()
+            self.persist()
         self.configure_task_controls()
         if persist:
             self.notify(f"{value} selected · Analyze to build a new preview")
@@ -1066,9 +1164,13 @@ class AegisAgentApp(ctk.CTk):
     def set_target(self, path):
         if self.busy:
             return
-        path = Path(path).resolve()
-        if not path.is_dir():
-            messagebox.showerror("Folder unavailable", "Choose an existing folder.")
+        try:
+            path = checked_root(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Folder unavailable", str(exc))
+            return
+        if path == self.target_dir:
+            self.switch_view("Workspace")
             return
         if (
             self.organization_plan
@@ -1079,12 +1181,13 @@ class AegisAgentApp(ctk.CTk):
             )
         ):
             return
+        self.stop_watch()
         self.target_dir = path
+        self.switch_view("Workspace")
         self.settings["last_dir"] = str(path)
         self.settings["recent_folders"] = [str(path)] + [
             p for p in self.settings.get("recent_folders", []) if p != str(path)
         ][:6]
-        self.persist()
         self.organization_plan, self.warnings = [], []
         self.phase = "empty"
         self.search_var.set("")
@@ -1092,14 +1195,15 @@ class AegisAgentApp(ctk.CTk):
         self.refresh_recent()
         self.update_folder_label()
         self.render_plan()
+        self.persist()
         self.notify("Folder selected · Analyze to see a preview")
 
     def update_folder_label(self):
         self.folder_label.configure(
             text=(
-                f"Selected folder: {self.target_dir.name}"
+                f"{self.tr('Selected folder')}: {self.target_dir.name or self.target_dir.anchor}"
                 if self.target_dir
-                else "Choose a folder to begin"
+                else self.tr("Choose a folder to begin")
             )
         )
         self.folder_path.configure(state="normal")
@@ -1109,7 +1213,7 @@ class AegisAgentApp(ctk.CTk):
         )
         self.folder_path.configure(state="readonly")
         self.folder_button.configure(
-            text="Change folder" if self.target_dir else "Choose folder"
+            text=self.tr("Change folder" if self.target_dir else "Choose folder")
         )
         self.update_folder_status()
 
@@ -1129,18 +1233,17 @@ class AegisAgentApp(ctk.CTk):
                 i["status"] in {"Skipped", "Not moved", "Conflict"}
                 for i in self.organization_plan
             )
-            prefix = "Organization needs review" if failed else "Organization complete"
+            prefix = (
+                "Organization stopped"
+                if self.result_stopped
+                else (
+                    "Organization needs review" if failed else "Organization complete"
+                )
+            )
             text = f"{prefix} · {moved} moved · {pending} left in place"
         elif self.warnings:
             text = "Analysis incomplete · Some items could not be checked — review warnings"
-        elif (
-            not self.organization_plan
-            and self.task.get() != "Files only"
-            and any(
-                isinstance(name, str) and (self.target_dir / name).is_dir()
-                for name in load_json(self.target_dir / ".aegis-categories.json", [])
-            )
-        ):
+        elif not self.organization_plan and self.already_organized:
             text = "Already organized for this task · No eligible items remain at the top level"
         elif not self.organization_plan:
             text = "No eligible items for this task · Excluded files and existing categories stay in place"
@@ -1148,9 +1251,27 @@ class AegisAgentApp(ctk.CTk):
             text = f"Preview ready · {len(self.ready_items())} items ready to organize · Nothing moved yet"
         else:
             text = "Review needed · No items selected to move — check excluded items and conflicts"
-        if self.cancel_event.is_set() and self.phase == "result":
-            text = text.replace("Organization complete", "Organization stopped")
-        self.folder_state.configure(text=text)
+        mode = self.tr(self.task.get())
+        if self.task.get() == "Files only":
+            mode += " / " + self.tr(self.strategy.get())
+        if self.task.get() != "Folders only":
+            preset = (
+                self.plan_settings.get("preset", OFF)
+                if self.phase != "empty"
+                else getattr(self, "active_preset", OFF)
+            )
+            if preset != OFF:
+                mode += f" / {preset}"
+        if self.hindi:
+            for phrase in (
+                "Preview ready",
+                "Organization complete",
+                "Already organized for this task",
+            ):
+                text = text.replace(phrase, self.tr(phrase))
+        self.folder_state.configure(
+            text=f"{mode}  |  {text}" if self.target_dir else text
+        )
 
     def post(self, callback):
         self.events.put(callback)
@@ -1188,6 +1309,7 @@ class AegisAgentApp(ctk.CTk):
         if self.busy:
             return
         self.busy = True
+        self.operation = complete
         self.progress.configure(mode="indeterminate")
         self.progress.start()
         self.cancel_event.clear()
@@ -1233,12 +1355,26 @@ class AegisAgentApp(ctk.CTk):
         self.cancel_button.grid_remove()
         self.progress.grid_remove()
         self.progress.set(0)
-        complete(result)
-        self.update_actions()
-        if self.current_view == "History":
-            self.refresh_history()
+        try:
+            complete(result)
+        finally:
+            self.operation = None
+            self.update_actions()
+            if self.current_view == "History":
+                self.refresh_history()
 
     def show_error(self, text):
+        if self.operation == self.execution_done:
+            self.result_stopped = True
+            self.phase = "result"
+            for item in self.ready_items():
+                item.update(
+                    status="Not moved",
+                    error="Operation stopped. Analyze again to retry.",
+                )
+        elif self.operation == self.undo_done:
+            self.phase = "empty"
+            self.organization_plan, self.warnings = [], []
         self.notify("Operation stopped · Review the error before continuing")
         self.render_plan()
         messagebox.showerror(
@@ -1260,6 +1396,7 @@ class AegisAgentApp(ctk.CTk):
                 "Cancellation requested. Wait for the operation to stop, then close the window.",
             )
             return
+        self.stop_watch()
         self.destroy()
 
     def run_analysis(self):
@@ -1304,21 +1441,52 @@ class AegisAgentApp(ctk.CTk):
             api_key=key,
             model=os.environ.get("AEGIS_GEMINI_MODEL", "gemini-2.5-flash"),
         )
+
+        preset = self.active_preset if self.task.get() != "Folders only" else OFF
+        snapshot = plan_options(
+            self.task.get(),
+            self.settings["strategy"],
+            options["exclusions"],
+            options["duplicates"],
+            preset,
+            self.presets.get(preset, []),
+        )
+
+        def work():
+            identity = root_id(root)
+            plan, warnings = analyze(root, **options)
+            apply_rules(root, plan, snapshot["rules"])
+            if identity != root_id(root):
+                raise ValueError("Working folder was replaced. Analyze again.")
+            organized = (
+                not plan and not warnings and has_organized_items(root, options["task"])
+            )
+            return plan, warnings, organized, snapshot, identity
+
         self.start_worker(
-            lambda: analyze(root, **options),
+            work,
             self.analysis_done,
             "Analyzing folder · No items will be moved",
         )
 
     def analysis_done(self, result):
-        self.organization_plan, self.warnings = result
+        self.tree.selection_remove(self.tree.selection())
+        (
+            self.organization_plan,
+            self.warnings,
+            self.already_organized,
+            self.plan_settings,
+            self.plan_root,
+        ) = result
         self.phase = "preview"
         self.page = 0
         self.filter.set("All items")
         self.search_var.set("")
         self.render_plan()
         self.notify(
-            f"Preview ready · {len(self.organization_plan):,} items · Review before organizing"
+            self.folder_state.cget("text")
+            if not self.organization_plan or self.warnings
+            else "Review the checked items before organizing. Double-click a row to see its full path."
         )
         if self.warnings:
             messagebox.showwarning(
@@ -1331,6 +1499,8 @@ class AegisAgentApp(ctk.CTk):
         self.render_after = self.after(180, self.reset_page)
 
     def reset_page(self):
+        if self.render_after:
+            self.after_cancel(self.render_after)
         self.render_after = None
         self.page = 0
         self.render_plan()
@@ -1353,6 +1523,12 @@ class AegisAgentApp(ctk.CTk):
             return "Duplicate"
         return "Review name" if item["confidence"] < 70 else "Ready"
 
+    @staticmethod
+    def needs_review(item):
+        return item["status"] in {"Skipped", "Conflict", "Not moved"} or (
+            item["status"] == "Will Move" and item["confidence"] < 70
+        )
+
     def render_plan(self):
         if not hasattr(self, "tree"):
             return
@@ -1367,11 +1543,10 @@ class AegisAgentApp(ctk.CTk):
                 not in (item["record"].name + " " + item["dest_folder"]).casefold()
             ):
                 return False
+            if choice == "Rule matches":
+                return bool(item.get("rule"))
             if choice == "Attention":
-                return item["confidence"] < 70 or item["status"] in {
-                    "Conflict",
-                    "Skipped",
-                }
+                return self.needs_review(item)
             if choice == "Duplicates":
                 return item["duplicate"]
             if choice == "Excluded":
@@ -1400,7 +1575,7 @@ class AegisAgentApp(ctk.CTk):
             item = self.organization_plan[index]
             status = self.display_status(item)
             tags = ["alternate"] if row % 2 else []
-            if status in {"Conflict", "Skipped", "Review name"}:
+            if status in {"Conflict", "Skipped", "Review name", "Not moved"}:
                 tags.append("attention")
             elif status == "Excluded":
                 tags.append("excluded")
@@ -1420,7 +1595,7 @@ class AegisAgentApp(ctk.CTk):
                     + item["record"].name,
                     item["dest_folder"],
                     human_size(item["record"].size),
-                    status,
+                    self.tr(status),
                 ),
                 tags=tags,
             )
@@ -1436,33 +1611,33 @@ class AegisAgentApp(ctk.CTk):
         )
         total = len(self.organization_plan)
         ready = self.ready_items()
-        attention = sum(
-            item["confidence"] < 70 or item["status"] in {"Conflict", "Skipped"}
-            for item in self.organization_plan
-        )
+        attention = sum(map(self.needs_review, self.organization_plan))
         duplicates = sum(item["duplicate"] for item in self.organization_plan)
         self.preview_title.configure(
-            text=(
+            text=self.tr(
                 "Organization results"
                 if self.phase == "result"
                 else "Organization preview"
             )
         )
-        self.preview_summary.configure(
-            text=(
-                f"{total:,} items · {len(ready):,} ready · {attention:,} need review · {duplicates:,} duplicates"
-                if total
-                else "Select a folder, then analyze to preview changes."
-            )
-        )
+        if self.phase == "result":
+            moved = sum(item["status"] == "Moved" for item in self.organization_plan)
+            summary = f"{moved:,} moved · {total - moved:,} left in place · {attention:,} need review"
+        elif total:
+            summary = f"{total:,} items · {len(ready):,} included · {attention:,} need review · {duplicates:,} duplicates"
+        elif self.phase == "preview":
+            summary = "No moves proposed"
+        else:
+            summary = "Choose what to organize in settings. Analysis leaves everything in place."
+        self.preview_summary.configure(text=summary)
         self.clear_button.configure(
             state="normal" if term or choice != "All items" else "disabled"
         )
         if not indices:
-            self.empty.place(relx=0, rely=0.13, relwidth=0.98, relheight=0.84)
+            self.empty.place(relx=0, rely=0, relwidth=1, relheight=1)
             if total:
                 title, body = (
-                    "No matching files.",
+                    "No matching items",
                     "Try a different search or filter. Your preview is still here.",
                 )
                 self.empty_action.configure(
@@ -1470,11 +1645,17 @@ class AegisAgentApp(ctk.CTk):
                 )
             elif self.phase == "empty":
                 title, body = (
-                    "A fresh start for your files.",
-                    "Analyze a folder to see where every file will go.\nNothing moves until you approve the preview.",
+                    (
+                        "Ready to analyze"
+                        if self.target_dir
+                        else "Choose a folder to start"
+                    ),
+                    "Preview destinations before you move anything.",
                 )
                 self.empty_action.configure(
-                    text="Analyze folder" if self.target_dir else "Choose a folder",
+                    text=self.tr(
+                        "Analyze folder" if self.target_dir else "Choose a folder"
+                    ),
                     command=(
                         self.run_analysis
                         if self.target_dir
@@ -1486,7 +1667,11 @@ class AegisAgentApp(ctk.CTk):
                     (
                         "Review analysis warnings"
                         if self.warnings
-                        else "Nothing to move for this task"
+                        else (
+                            "Already organized for this task"
+                            if self.already_organized
+                            else "Nothing to move for this task"
+                        )
                     ),
                     (
                         "Some items could not be inspected. Check the warnings before retrying."
@@ -1497,7 +1682,7 @@ class AegisAgentApp(ctk.CTk):
                 self.empty_action.configure(
                     text="Choose another folder", command=self.change_target_folder
                 )
-            self.empty_title.configure(text=title)
+            self.empty_title.configure(text=self.tr(title))
             self.empty_text.configure(text=body)
         else:
             self.empty.place_forget()
@@ -1520,11 +1705,38 @@ class AegisAgentApp(ctk.CTk):
         if not hasattr(self, "execute_button"):
             return
         self.update_folder_status()
+        self.save_button.configure(
+            state=(
+                "normal"
+                if self.phase == "preview" and self.organization_plan and not self.busy
+                else "disabled"
+            )
+        )
+        self.resume_button.configure(
+            state=(
+                "normal"
+                if self.target_dir
+                and not self.busy
+                and plan_path(self.target_dir).is_file()
+                else "disabled"
+            )
+        )
+        self.watch_button.configure(
+            state="normal" if self.target_dir and not self.busy else "disabled"
+        )
         ready = self.ready_items()
         can_move = bool(ready) and self.phase == "preview" and not self.busy
         self.execute_button.configure(
             state="normal" if can_move else "disabled",
-            text=f"Organize {len(ready):,} items" if ready else "Organize items",
+            text=(
+                (
+                    f"{self.tr('Organize items')} ({len(ready):,})"
+                    if self.hindi
+                    else f"Organize {len(ready):,} items"
+                )
+                if ready
+                else self.tr("Organize items")
+            ),
         )
         if self.phase == "result":
             count = sum(item["status"] == "Moved" for item in self.organization_plan)
@@ -1532,8 +1744,14 @@ class AegisAgentApp(ctk.CTk):
                 text=f"{count:,} moved · Analyze again for a new plan."
             )
         else:
+            hidden = self.off_page_count(ready)
+            note = (
+                f"{hidden:,} included outside this page"
+                if hidden
+                else "No files are deleted"
+            )
             self.selection_summary.configure(
-                text=f'{len(ready):,} included · {human_size(sum(item["record"].size for item in ready))} · No files are deleted'
+                text=f'{len(ready):,} included · {human_size(sum(item["record"].size for item in ready))} · {note}'
             )
         recoverable = bool(self.target_dir and (self.target_dir / JOURNAL).exists())
         self.undo_button.configure(
@@ -1555,7 +1773,9 @@ class AegisAgentApp(ctk.CTk):
             )
         self.analyze_button.configure(
             state="disabled" if self.busy else "normal",
-            text="Refresh preview" if self.phase == "preview" else "Analyze folder",
+            text=self.tr(
+                "Refresh preview" if self.phase == "preview" else "Analyze folder"
+            ),
         )
         self.edit_button.configure(
             state=(
@@ -1566,12 +1786,32 @@ class AegisAgentApp(ctk.CTk):
     def selected_indices(self):
         return [int(iid) for iid in self.tree.selection()]
 
+    def off_page_count(self, ready):
+        shown = {id(self.organization_plan[i]) for i in self.visible_indices}
+        return sum(id(item) not in shown for item in ready)
+
     def select_page(self, event=None):
         self.tree.selection_set(self.tree.get_children())
         return "break"
 
+    def read_selection(self, event=None):
+        indices = self.selected_indices()
+        if indices and not self.busy:
+            item = self.organization_plan[indices[0]]
+            messagebox.showinfo(
+                self.tr("Details / edit"),
+                f"{item['record'].name}\n{self.tr('Destination folder')} · {item['dest_folder']}\n{self.tr(self.display_status(item))}\n{item.get('error') or item['reason']}",
+            )
+        return "break"
+
     def inspect_selection(self, event=None):
         indices = self.selected_indices()
+        if indices and self.tree.focus_get() == self.tree:
+            item = self.organization_plan[indices[0]]
+            announce(
+                self.tree,
+                f"{item['record'].name}, {item['dest_folder']}, {self.tr(self.display_status(item))}",
+            )
         self.edit_button.configure(
             state="normal" if indices and not self.busy else "disabled"
         )
@@ -1591,6 +1831,15 @@ class AegisAgentApp(ctk.CTk):
                 return "break"
 
     def open_editor(self, event=None):
+        if (
+            event
+            and event.num == 1
+            and (
+                self.tree.identify_region(event.x, event.y) != "cell"
+                or self.tree.identify_column(event.x) == "#1"
+            )
+        ):
+            return "break"
         indices = self.selected_indices()
         if self.busy or not indices:
             return "break"
@@ -1621,6 +1870,8 @@ class AegisAgentApp(ctk.CTk):
         dialog.configure(fg_color=BG)
         dialog.transient(self)
         item = self.organization_plan[indices[0]]
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.pack(side="bottom", fill="x", padx=28, pady=18)
         self.label(
             dialog, "Review destination" if editable else "Organization result", "h2"
         ).pack(anchor="w", padx=28, pady=(28, 8))
@@ -1659,7 +1910,11 @@ class AegisAgentApp(ctk.CTk):
             (
                 ""
                 if len(common) == 1
-                else "Multiple destinations selected. Enter a name to apply to all."
+                else (
+                    "Multiple destinations selected. Enter a name to apply to all."
+                    if editable
+                    else "These items have different destinations."
+                )
             ),
             "small",
             MUTED,
@@ -1694,8 +1949,11 @@ class AegisAgentApp(ctk.CTk):
             wraplength=550,
             justify="left",
         ).pack(anchor="w", padx=28, pady=(0, 8))
-        actions = ctk.CTkFrame(dialog, fg_color="transparent")
-        actions.pack(side="bottom", fill="x", padx=28, pady=28)
+        if editable:
+            self.editor_preview = entry
+            self.editor_entry.bind(
+                "<KeyRelease>", lambda event: self.preview_destination(item)
+            )
         if editable:
             self.button(
                 actions,
@@ -1703,6 +1961,14 @@ class AegisAgentApp(ctk.CTk):
                 self.apply_editor_destination,
                 primary=True,
             ).pack(side="right")
+        if (
+            len(indices) == 1
+            and item["record"].kind == "file"
+            and item["record"].path.suffix.lower() in SUPPORTED
+        ):
+            self.button(
+                actions, "Preview content", lambda: self.show_content(item)
+            ).pack(side="left")
         self.button(actions, "Close", self.close_editor).pack(side="right", padx=10)
         dialog.protocol("WM_DELETE_WINDOW", self.close_editor)
         dialog.bind("<Escape>", lambda event: self.close_editor())
@@ -1719,6 +1985,19 @@ class AegisAgentApp(ctk.CTk):
             ),
         )
         return "break"
+
+    def preview_destination(self, item):
+        try:
+            name = validate_folder(self.editor_entry.get().strip())
+            path = str(self.target_dir / name / item["record"].name)
+        except ValueError:
+            path = ""
+        self.editor_preview.configure(state="normal")
+        self.editor_preview.delete(0, "end")
+        self.editor_preview.insert(0, path)
+        self.editor_preview.xview_moveto(1)
+        self.editor_preview.configure(state="readonly")
+        self.editor_error.configure(text="")
 
     def apply_editor_destination(self):
         self.destination_var.set(self.editor_entry.get())
@@ -1755,7 +2034,11 @@ class AegisAgentApp(ctk.CTk):
     def toggle_selected(self):
         if self.busy or self.phase != "preview":
             return "break"
-        indices = self.selected_indices()
+        indices = [
+            i
+            for i in self.selected_indices()
+            if self.organization_plan[i]["status"] == "Will Move"
+        ]
         include = not all(
             self.organization_plan[i].get("included", True) for i in indices
         )
@@ -1788,14 +2071,17 @@ class AegisAgentApp(ctk.CTk):
                 raise ValueError("The destination must stay inside the working folder.")
             if folder.exists() and is_link(folder):
                 raise ValueError("Choose a regular folder, not a link or junction.")
+            selected = set(indices)
             if any(
-                getattr(self.organization_plan[i]["record"], "kind", "file") == "folder"
-                and folder.resolve()
-                == self.organization_plan[i]["record"].path.resolve()
-                for i in indices
+                item["record"].path == folder
+                and (
+                    i in selected
+                    or (item["status"] == "Will Move" and item.get("included", True))
+                )
+                for i, item in enumerate(self.organization_plan)
             ):
                 raise ValueError(
-                    "A folder cannot be moved inside itself. Choose a different parent category."
+                    "This destination is also being moved. Exclude that folder or choose another parent."
                 )
         except (ValueError, OSError) as exc:
             if self.edit_dialog:
@@ -1807,15 +2093,13 @@ class AegisAgentApp(ctk.CTk):
             return
         for index in indices:
             item = self.organization_plan[index]
-            conflict = (folder / item["record"].name).exists() or (
-                folder.exists() and not folder.is_dir()
-            )
+            conflict = destination_error(self.target_dir, name, item["record"].name)
             item.update(
                 dest_folder=name,
                 reason="Destination chosen by you",
                 confidence=100,
                 status="Conflict" if conflict else "Will Move",
-                error="Destination already exists" if conflict else "",
+                error=conflict,
                 included=not conflict,
             )
         self.render_plan()
@@ -1841,17 +2125,26 @@ class AegisAgentApp(ctk.CTk):
         plan = self.ready_items()
         if not plan:
             return
-        count = len({item["dest_folder"] for item in plan})
+        count = len({item["dest_folder"].casefold() for item in plan})
+        hidden = self.off_page_count(plan)
+        extra = (
+            f"\n\nThis includes {hidden:,} items outside the current page or filter."
+            if hidden
+            else ""
+        )
         if not messagebox.askyesno(
             "Organize these items?",
-            f"Move {len(plan):,} items into {count:,} folders?\n\n{self.target_dir}\n\nExisting destinations will be skipped. You can undo this session in Recovery.",
+            f"Move {len(plan):,} items into {count:,} folders?{extra}\n\n{self.target_dir}\n\nExisting destinations will be skipped. You can undo this session in Recovery.",
         ):
             return
         root = self.target_dir
+        verify = self.verify_var.get()
 
         def work():
+            if self.plan_root != root_id(root):
+                raise ValueError("Folder was replaced. Analyze again.")
             count, errors = execute_plan(
-                root, plan, self.report_progress, self.cancel_event
+                root, plan, self.report_progress, self.cancel_event, verify=verify
             )
             self.record_history(
                 "Organize", root, count, len(errors), self.cancel_event.is_set()
@@ -1883,17 +2176,13 @@ class AegisAgentApp(ctk.CTk):
 
     def execution_done(self, result):
         count, errors = result
+        self.result_stopped = self.cancel_event.is_set()
         for item in self.organization_plan:
             if item["status"] == "Will Move" and item.get("included", True):
                 item["status"] = "Not moved"
         self.phase = "result"
-        self.render_plan()
-        prefix = (
-            "Stopped safely" if self.cancel_event.is_set() else "Organization complete"
-        )
-        self.notify(
-            f"{prefix} · {count:,} moved · {len(errors):,} skipped · Recovery is available"
-        )
+        self.clear_filters()
+        self.notify(self.folder_state.cget("text"))
         if errors:
             messagebox.showwarning(
                 "Some items stayed in place",
@@ -1928,9 +2217,12 @@ class AegisAgentApp(ctk.CTk):
         count, errors = result
         self.organization_plan, self.warnings = [], []
         self.phase = "empty"
-        self.render_plan()
-        self.refresh_history()
-        prefix = "Stopped safely" if self.cancel_event.is_set() else "Recovery complete"
+        self.clear_filters()
+        prefix = (
+            "Stopped safely"
+            if self.cancel_event.is_set()
+            else ("Recovery needs review" if errors else "Recovery complete")
+        )
         self.notify(f"{prefix} · {count:,} items restored · {len(errors):,} conflicts")
         if errors:
             messagebox.showwarning(
@@ -1972,7 +2264,7 @@ class AegisAgentApp(ctk.CTk):
             self.label(card, label, "bold").grid(
                 row=0, column=0, sticky="w", padx=18, pady=(12, 0)
             )
-            self.label(card, stamp, "small", MUTED).grid(
+            self.label(card, stamp + recovery_progress(path), "small", MUTED).grid(
                 row=1, column=0, sticky="w", padx=18, pady=(0, 12)
             )
             button = self.button(
@@ -2019,48 +2311,12 @@ class AegisAgentApp(ctk.CTk):
         if not path:
             return
 
-        def cell(value):
-            value = str(value)
-            return (
-                "'" + value
-                if value.startswith(("=", "+", "-", "@", "\t", "\r"))
-                else value
-            )
-
         try:
-            with open(path, "w", encoding="utf-8-sig", newline="") as stream:
-                writer = csv.writer(stream)
-                writer.writerow(
-                    [
-                        "Item",
-                        "Type",
-                        "Source",
-                        "Destination path",
-                        "Bytes",
-                        "Included",
-                        "Status",
-                        "Reason",
-                    ]
-                )
-                for item in self.organization_plan:
-                    writer.writerow(
-                        [
-                            cell(item["record"].name),
-                            getattr(item["record"], "kind", "file"),
-                            cell(item["record"].path),
-                            cell(
-                                self.target_dir
-                                / item["dest_folder"]
-                                / item["record"].name
-                            ),
-                            item["record"].size,
-                            item.get("included", True),
-                            self.display_status(item),
-                            cell(item.get("error") or item["reason"]),
-                        ]
-                    )
+            write_report(
+                self.target_dir, self.organization_plan, path, self.display_status
+            )
             self.notify(f"Report exported · {Path(path).name}")
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Could not export report", str(exc))
 
 

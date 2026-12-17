@@ -8,7 +8,13 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
 from collections import Counter
-from aegis_core import eligible, validate_folder, fingerprint
+from aegis_core import (
+    checked_root,
+    destination_error,
+    eligible,
+    validate_folder,
+    fingerprint,
+)
 
 NOISE_WORDS = {
     "screencapture",
@@ -132,7 +138,15 @@ class FileRecord:
                         url = line.strip().split("=", 1)[1]
                         if "extension://" in url:
                             continue
-                        domain = urlparse(url).netloc.replace("www.", "")
+                        parsed = urlparse(url)
+                        if (
+                            parsed.scheme not in {"http", "https"}
+                            or not parsed.hostname
+                        ):
+                            continue
+                        domain = parsed.hostname.removeprefix("www.")
+                        if not re.fullmatch(r"[\w.-]+", domain):
+                            continue
                         if len(domain) == 32 and domain.isalpha() and domain.islower():
                             continue
                         return domain
@@ -292,7 +306,9 @@ def analyze(
         raise ValueError("Unknown organization task")
     if task != "Files only":
         return analyze_folders(root, task, exclusions, cancel, progress, duplicates)
-    root = Path(root).resolve()
+    root = checked_root(root)
+    if strategy not in {"Smart sessions", "File type", "By month", "Gemini assisted"}:
+        raise ValueError("Unknown grouping strategy")
     excluded = {part.strip().lower() for part in exclusions.split(",") if part.strip()}
     records, warnings = [], []
 
@@ -369,16 +385,7 @@ def analyze(
 
     def add(record, folder, confidence, reason, duplicate=False):
         folder = validate_folder(folder[:100].rstrip(" ."))
-        destination = root / folder / record.name
-        conflict = destination.exists() or (
-            destination.parent.exists() and not destination.parent.is_dir()
-        )
-        escape = destination.parent.resolve().parent != root
-        error = (
-            "Destination already exists"
-            if conflict
-            else ("Destination points outside target" if escape else "")
-        )
+        error = destination_error(root, folder, record.name)
         plan.append(
             {
                 "record": record,
